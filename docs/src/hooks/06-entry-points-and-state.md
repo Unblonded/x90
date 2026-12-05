@@ -146,7 +146,8 @@ names             up to 47 characters, per tab / table script
 entries           256 per script
 space             256 KB per script in total; one T at most 64 KB
 changed struct    a different sizeof starts fresh (the old entry is left unused)
-full              prints [Keep("name"): no room left, it resets on rebuild] once
+full              each new name still gets its own variable, but it resets when you rebuild;
+                  prints [Keep("name"): the store is full, so it resets when you rebuild] once per name
 ```
 
 ### Example

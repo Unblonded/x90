@@ -780,6 +780,41 @@ inline Store* Get()
     g_store = s;
     return s;
 }
+
+// When the shared store is full: memory of this build for `name` (with `size`), the same block on every
+// call. fresh = it was just made (the caller puts the initial value in). Null if out of memory.
+struct LocalVar { char name[48]; uint32_t size; void* data; LocalVar* next; };
+inline LocalVar* volatile g_locals = nullptr;
+inline volatile LONG g_localLock = 0;
+inline void* Local(const char* name, size_t size, size_t align, bool& fresh)
+{
+    fresh = false;
+    if (!name) name = "";
+    shield::NoBreak nb;
+    while (InterlockedCompareExchange(&g_localLock, 1, 0) != 0) YieldProcessor();
+    void* out = nullptr;
+    for (LocalVar* v = g_locals; v && !out; v = v->next)
+        if (v->size == size && !strncmp(v->name, name, sizeof(v->name) - 1)) out = v->data;
+    if (!out)
+    {
+        if (LocalVar* v = (LocalVar*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LocalVar)))
+        {
+            v->data = _aligned_malloc(size, align < 16 ? 16 : align);
+            if (v->data)
+            {
+                strncpy_s(v->name, name, _TRUNCATE);
+                v->size = (uint32_t)size;
+                v->next = g_locals;
+                g_locals = v;
+                out = v->data;
+                fresh = true;
+            }
+            else HeapFree(GetProcessHeap(), 0, v);
+        }
+    }
+    InterlockedExchange(&g_localLock, 0);
+    return out;
+}
 } // namespace keep
 
 // A variable that survives rebuilds: the first call creates `name` with `initial`, every later call
@@ -826,10 +861,18 @@ template <class T> inline T& Keep(const char* name, const T& initial = T{})
         InterlockedExchange(&s->lock, 0);
     }
     if (found) return *found;
-    // No room (or no name): a plain variable for this build only, and a note in the output.
-    static T fallback = initial;
-    static volatile LONG warned = 0;
-    if (InterlockedExchange(&warned, 1) == 0) PrintText("[Keep(\"%s\"): no room left, it resets on rebuild]\n", name ? name : "");
+    // No room (or no name): a variable of this build only, still one per name, and a note in the output.
+    bool fresh = false;
+    if (T* local = (T*)keep::Local(name, sizeof(T), alignof(T), fresh))
+    {
+        if (fresh)
+        {
+            memcpy((void*)local, &initial, sizeof(T));
+            PrintText("[Keep(\"%s\"): the store is full, so it resets when you rebuild]\n", name ? name : "");
+        }
+        return *local;
+    }
+    static T fallback = initial; // out of memory: the last resort, shared by every such name of this type
     return fallback;
 }
 } // namespace memhook

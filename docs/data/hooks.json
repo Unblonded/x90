@@ -965,7 +965,7 @@
    "keywords": "keep persist survive rebuild hot reload state static counter save",
    "summary": "A variable that keeps its value when you rebuild (F5 again).",
    "syntax": "template <class T> T& Keep(const char* name, const T& initial = T{});",
-   "details": "The first call creates `name` with `initial`; every later call, in this build or **any later build**, returns a reference to the same memory, until the game exits. Hold the reference in a `static` so the lookup runs once per build:\n\n```cpp\nstatic int& kills = Keep<int>(\"kills\");\nstatic float& best = Keep<float>(\"best\", 100.0f);\n```\n\nHow it works: a small shared-memory store (`Local\\x90_keep_<pid>_<channel>`) that the first build opens and never closes, so it outlives each DLL. Entries are matched by **name and size**.\n\n```text\nT                 plain data only: numbers, structs of numbers, uint64_t addresses, fixed arrays\n                  (no std::string, vector, or pointers into your own DLL: those die with the build)\nnames             up to 47 characters, per tab / table script\nentries           256 per script\nspace             256 KB per script in total; one T at most 64 KB\nchanged struct    a different sizeof starts fresh (the old entry is left unused)\nfull              prints [Keep(\"name\"): no room left, it resets on rebuild] once\n```",
+   "details": "The first call creates `name` with `initial`; every later call, in this build or **any later build**, returns a reference to the same memory, until the game exits. Hold the reference in a `static` so the lookup runs once per build:\n\n```cpp\nstatic int& kills = Keep<int>(\"kills\");\nstatic float& best = Keep<float>(\"best\", 100.0f);\n```\n\nHow it works: a small shared-memory store (`Local\\x90_keep_<pid>_<channel>`) that the first build opens and never closes, so it outlives each DLL. Entries are matched by **name and size**.\n\n```text\nT                 plain data only: numbers, structs of numbers, uint64_t addresses, fixed arrays\n                  (no std::string, vector, or pointers into your own DLL: those die with the build)\nnames             up to 47 characters, per tab / table script\nentries           256 per script\nspace             256 KB per script in total; one T at most 64 KB\nchanged struct    a different sizeof starts fresh (the old entry is left unused)\nfull              each new name still gets its own variable, but it resets when you rebuild;\n                  prints [Keep(\"name\"): the store is full, so it resets when you rebuild] once per name\n```",
    "example": "HOOK(\"game.exe+4A2C0\") {\n    static int& hits = Keep<int>(\"hits\");\n    static uint64_t& player = Keep<uint64_t>(\"player\");\n    hits++;\n    player = ctx.rcx;   // still there after the next F5\n    Watch(\"hits\", hits);\n}",
    "notes": "Keep is shared by every thread: use `InterlockedIncrement((volatile LONG*)&hits)` for counters several game threads bump at once.",
    "sections": [],
@@ -2007,5 +2007,5 @@
    ]
   }
  ],
- "version": 7
+ "version": 8
 }

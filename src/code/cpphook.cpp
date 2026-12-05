@@ -16,10 +16,14 @@ using namespace cpphookipc;
 
 namespace
 {
+constexpr int kTimedOut = -2;
+
 // Runs an exe with its output captured, no console window. `env` is a VAR=VAL\0...\0 block (or empty
-// to inherit), `cwd` the working directory (or empty). Returns the combined stdout+stderr.
+// to inherit), `cwd` the working directory (or empty). Returns the exit code with the combined
+// stdout+stderr in `out`, or kTimedOut if it was still running after `timeoutMs`: then it and every
+// process it started (cl runs link.exe, vcvars runs cmd and more) are stopped together, through a job.
 int RunExe(const std::string& exe, const std::string& args, const std::string& cwd,
-           const std::string& env, std::string& out)
+           const std::string& env, std::string& out, DWORD timeoutMs)
 {
     out.clear();
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
@@ -34,24 +38,70 @@ int RunExe(const std::string& exe, const std::string& args, const std::string& c
     si.hStdError = wr;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
+    // Closing the job kills whatever is still in it.
+    HANDLE job = CreateJobObjectA(nullptr, nullptr);
+    if (job)
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    }
+
     std::string cmd = "\"" + exe + "\" " + args;
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+    BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                              env.empty() ? nullptr : (LPVOID)env.data(),
                              cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
     CloseHandle(wr);
-    if (!ok) { CloseHandle(rd); out = "CreateProcess failed (" + std::to_string(GetLastError()) + ")."; return -1; }
+    if (!ok)
+    {
+        CloseHandle(rd);
+        if (job) CloseHandle(job);
+        out = "CreateProcess failed (" + std::to_string(GetLastError()) + ").";
+        return -1;
+    }
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) { CloseHandle(job); job = nullptr; }
+    ResumeThread(pi.hThread);
 
+    // Read without blocking, so the time limit holds even while the tool prints nothing.
+    const ULONGLONG start = GetTickCount64();
+    bool timedOut = false;
     char buf[4096];
-    DWORD n;
-    while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n) out.append(buf, n);
+    for (;;)
+    {
+        DWORD avail = 0, n = 0;
+        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr)) break; // every writer has closed it
+        if (avail)
+        {
+            if (!ReadFile(rd, buf, sizeof(buf), &n, nullptr) || !n) break;
+            out.append(buf, n);
+            continue;
+        }
+        if (GetTickCount64() - start >= timeoutMs)
+        {
+            timedOut = true;
+            break;
+        }
+        Sleep(15);
+    }
+    if (timedOut)
+    {
+        if (job) TerminateJobObject(job, 1);
+        else TerminateProcess(pi.hProcess, 1);
+    }
     CloseHandle(rd);
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    WaitForSingleObject(pi.hProcess, timedOut ? 5000 : INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    return (int)code;
+    if (job) CloseHandle(job);
+    return timedOut ? kTimedOut : (int)code;
 }
+
+std::string Seconds(DWORD ms) { return std::to_string(ms / 1000) + " seconds"; }
+
+// Time limits: the compiler on a big script with big headers takes several seconds; minutes means stuck.
+constexpr DWORD kCompileMs = 180000, kCheckMs = 60000, kVcvarsMs = 120000, kVswhereMs = 30000;
 
 std::string EnvVar(const char* name)
 {
@@ -83,7 +133,7 @@ std::string SearchVcvars()
     std::string install;
     RunExe(vswhere, "-latest -prerelease -products * "
                     "-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 "
-                    "-property installationPath", "", "", install);
+                    "-property installationPath", "", "", install, kVswhereMs);
     while (!install.empty() && (install.back() == '\r' || install.back() == '\n' || install.back() == ' '))
         install.pop_back();
     if (install.empty()) return {};
@@ -257,7 +307,12 @@ bool CppHook::EnsureEnv(std::string& error) const
     // Run vcvars once and capture the resulting environment, so later builds skip it entirely.
     char comspec[MAX_PATH]; if (!GetEnvironmentVariableA("ComSpec", comspec, MAX_PATH)) strcpy_s(comspec, "cmd.exe");
     std::string out;
-    RunExe(comspec, "/c \"\"" + vcvars + "\" >nul 2>&1 && set\"", "", "", out);
+    if (RunExe(comspec, "/c \"\"" + vcvars + "\" >nul 2>&1 && set\"", "", "", out, kVcvarsMs) == kTimedOut)
+    {
+        error = "Setting up the Visual C++ compiler (vcvars64.bat) didn't finish within " + Seconds(kVcvarsMs) +
+                " and was stopped. Try again; if it keeps happening, repair the Build Tools install.";
+        return false;
+    }
 
     std::string block;
     std::string path;
@@ -512,8 +567,15 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     // guard. Only with memhook.h: without it the symbol doesn't exist (and the DLL couldn't run anyway).
     if (source.find("memhook.h") != std::string::npos) args += " /ENTRY:memhook_Entry";
     std::string raw;
-    RunExe(m_clPath, args, m_buildDir, m_envBlock, raw);
+    const bool timedOut = RunExe(m_clPath, args, m_buildDir, m_envBlock, raw, kCompileMs) == kTimedOut;
     log = TidyLog(raw);
+    if (timedOut)
+    {
+        for (const char* ext : { ".obj", ".exp", ".lib", ".dll" }) DeleteFileA((stem + ext).c_str());
+        log += "The compiler didn't finish within " + Seconds(kCompileMs) + " and was stopped. Something may be "
+               "holding it up (a file another program has locked, antivirus scanning the build folder); try again.\n";
+        return false;
+    }
 
     for (const char* ext : { ".obj", ".exp", ".lib" }) DeleteFileA((stem + ext).c_str());
     dllPath = m_buildDir + "\\" + dll;
@@ -555,8 +617,7 @@ bool CppHook::CheckSyntax(const std::string& source, std::string& output, std::s
     const std::string args = "/nologo /Zs /std:c++20 /EHsc " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs +
                              " /DMEMHOOK_CHANNEL=" + std::to_string(m_channel) + " \"" + file + "\"";
     output.clear();
-    RunExe(m_clPath, args, m_buildDir, m_envBlock, output);
-    return true;
+    return RunExe(m_clPath, args, m_buildDir, m_envBlock, output, kCheckMs) != kTimedOut; // stuck: no diagnostics this time
 }
 
 namespace
@@ -586,11 +647,13 @@ void CppLinter::Update(const std::string& source, unsigned idleMs)
     m_thread = std::thread([this, src = m_checked] {
         std::string out, file;
         std::vector<Diag> d;
-        if (m_hook.CheckSyntax(src, out, file)) d = ParseOutput(out, file);
+        if (m_hook.CheckSyntax(src, out, file))
         {
+            d = ParseOutput(out, file);
             std::lock_guard<std::mutex> l(m_lock);
             m_diags.swap(d);
         }
+        // else the compiler couldn't run or got stuck: keep the last results rather than show "no errors"
         m_busy = false;
     });
 }
@@ -828,9 +891,18 @@ void CppHook::ApplyWorker(std::vector<Site> sites, std::string source)
         finish();
         return;
     }
-    for (int i = 0; i < 200 && !m_block->ready; i++) Sleep(10);
+    // The DLL publishes its thunks before it bumps loadGen, so they can be used from here on; `ready`
+    // follows once it has reported any HOOK it couldn't match.
+    for (int i = 0; i < 300 && !m_block->ready; i++) Sleep(10);
     thunks.assign(n, 0);
     for (uint32_t i = 0; i < n; i++) thunks[i] = m_block->thunks[i];
+    for (uint32_t i = 0; i < n; i++)
+        if (!thunks[i])
+            log += "[HOOK(\"" + sites[i].expr + "\") isn't active in this build, so the game runs its own code there: "
+                   "it isn't in the compiled code (inside #if 0, or a macro?), or the script couldn't set it up.]\n";
+    if (!m_block->ready)
+        log += "[The script loaded but didn't finish starting within 3 seconds (something in it may be stuck), so "
+               "Run (F6) and switching it on/off won't work until you rebuild. Its HOOKs are active.]\n";
     ok = true;
     finish();
 }

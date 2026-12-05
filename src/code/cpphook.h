@@ -90,7 +90,8 @@ public:
     static int FirstErrorLine(const std::string& log);
 
     // Parses `source` with the compiler (cl /Zs: no code is generated, nothing is linked or injected) and
-    // returns its raw output. Blocks for a second or so: worker threads only. False if cl couldn't run.
+    // returns its raw output. Blocks for a second or so: worker threads only. False if cl couldn't run
+    // (or was stopped after a minute without finishing).
     bool CheckSyntax(const std::string& source, std::string& output, std::string& file);
 
     // Extra folders and libraries for every build, ';'-separated (Settings > C++ Hooks). The common
