@@ -2056,6 +2056,7 @@ void App::Frame()
     if (m_showAob) DrawAobScan();
     DrawTraceWindows();
     DrawBreakpoints();
+    if (m_showSymbols) DrawSymbols();
     if (!m_showInjected) DrainInjectResults();
     if (m_showInjected) DrawInjected();
     if (m_showSettings) DrawSettings();
@@ -2181,6 +2182,7 @@ void App::DrawMenuBar()
         tool(m_showAob, kWinAob);
         if (ImGui::MenuItem(kWinStrings)) OpenStrings("");
         tool(m_showCodeFilter, kWinCodeFilter);
+        if (ImGui::MenuItem(kWinSymbols)) OpenSymbols();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Tools"))
@@ -3841,6 +3843,9 @@ void App::DrawAbout()
     ImGui::BulletText("When one is hit the whole game freezes; Tools > Breakpoints shows registers and the stack.");
     ImGui::BulletText("F9 continue, F7 step into, F8 step over, Shift+F8 step out.");
     ImGui::BulletText("Double-click a register to change it. Remove all lets the game run on.");
+    ImGui::BulletText("Right-click an address > Break when written / accessed: stops on the instruction that did it.");
+    ImGui::BulletText("Breakpoints tab: a condition (rcx == 5, float[rbx+30] < #50) and Stop or Log each hit.");
+    ImGui::BulletText("Search > Symbols finds functions and globals by name (Health, Damage, ...).");
     ImGui::Spacing();
     ImGui::TextColored(kColAccent, "Find out what writes / accesses an address");
     ImGui::BulletText("Right-click an address list entry (or bytes in the memory view).");
@@ -7418,6 +7423,8 @@ void App::DrawAddressTools(uint64_t address, ValueType type, int size, bool brow
         const int n = std::min(size, 8);
         if (ImGui::MenuItem(ICON_EDIT "  Find out what writes to this address")) StartTrace(address, n, TraceKind::Writes);
         if (ImGui::MenuItem(ICON_EYE "  Find out what accesses this address")) StartTrace(address, n, TraceKind::Accesses);
+        if (ImGui::MenuItem(ICON_BREAKPOINT "  Break when this is written")) AddDataBreak(address, n, true);
+        if (ImGui::MenuItem(ICON_BREAKPOINT "  Break when this is accessed")) AddDataBreak(address, n, false);
     }
 }
 
@@ -7430,6 +7437,8 @@ bool App::IsCodeAddress(uint64_t address) const
 void App::DrawCodeTools(uint64_t address, const char* text, uint64_t function, bool inMemoryView, bool showNav)
 {
     if (!IsCodeAddress(address)) return;
+    if (!inMemoryView && ImGui::MenuItem(m_bp.Attached() && m_bp.HasBreakpoint(address) ? ICON_BREAKPOINT "  Remove breakpoint" : ICON_BREAKPOINT "  Breakpoint"))
+        ToggleBreakpoint(address);
     if (ImGui::MenuItem(ICON_SEARCH "  Find out what addresses this accesses")) StartTrace(address, 1, TraceKind::Instruction);
     if (text && *text && ImGui::MenuItem(ICON_HELP "  Explain this instruction")) OpenOpcodes(text);
     if (ImGui::MenuItem(ICON_PAGE "  Decompile function here")) StartDecompile(function ? function : address);

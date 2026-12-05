@@ -228,7 +228,7 @@ void SymbolTable::Start(HANDLE process, const std::wstring& cacheDir, bool downl
     {
         std::lock_guard<std::mutex> lock(m_dbgMutex);
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS | SYMOPT_AUTO_PUBLICS |
-                      SYMOPT_INCLUDE_32BIT_MODULES);
+                      SYMOPT_INCLUDE_32BIT_MODULES | SYMOPT_CASE_INSENSITIVE);
         if (!SymInitializeW(m_process, L"", FALSE)) return;
     }
     m_stop = false;
@@ -481,6 +481,87 @@ bool SymbolTable::AddressOf(const std::string& module, const std::string& name, 
     }
     out = si->Address;
     return true;
+}
+
+std::vector<SymbolTable::Found> SymbolTable::Search(const std::string& module, const std::string& text, size_t max,
+                                                    bool* truncated) const
+{
+    std::vector<Found> out;
+    if (truncated) *truncated = false;
+    if (!m_running || (module.empty() && text.empty())) return out;
+    // DbgHelp's wildcards: "*" any run of characters. A typed * or ? passes through.
+    const std::string mask = (module.empty() ? std::string("*") : ModuleStem(module)) + "!*" + text + "*";
+    struct Ctx
+    {
+        std::vector<Found>* out;
+        std::vector<uint64_t> bases;
+        std::set<std::pair<uint64_t, std::string>> seen;
+        size_t max;
+        bool truncated = false;
+    } ctx{ &out, {}, {}, max };
+    {
+        std::lock_guard<std::mutex> dbg(m_dbgMutex);
+        if (!m_running) return out;
+        SymEnumSymbols(
+            m_process, 0, mask.c_str(),
+            [](PSYMBOL_INFO si, ULONG, PVOID user) -> BOOL {
+                Ctx& c = *(Ctx*)user;
+                if (c.out->size() >= c.max)
+                {
+                    c.truncated = true;
+                    return FALSE;
+                }
+                std::string name(si->Name, si->NameLen);
+                if (!c.seen.insert({ si->Address, name }).second) return TRUE; // a function and its public
+                Found f;
+                f.name = std::move(name);
+                f.address = si->Address;
+                f.size = si->Size;
+                c.out->push_back(std::move(f));
+                c.bases.push_back(si->ModBase);
+                return TRUE;
+            },
+            &ctx);
+    }
+    if (truncated) *truncated = ctx.truncated;
+    // Module names, and whether each one is code (in executable memory).
+    {
+        std::lock_guard<std::mutex> lock(m_infoMutex);
+        for (size_t i = 0; i < out.size(); i++)
+            for (const auto& l : m_loaded)
+                if (l.base == ctx.bases[i]) out[i].module = l.name;
+    }
+    uint64_t regionStart = 0, regionEnd = 0;
+    bool regionCode = false;
+    std::vector<size_t> order(out.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return out[a].address < out[b].address; });
+    for (size_t i : order)
+    {
+        Found& f = out[i];
+        if (f.address < regionStart || f.address >= regionEnd)
+        {
+            MEMORY_BASIC_INFORMATION mbi{};
+            regionCode = false;
+            if (VirtualQueryEx(m_process, (LPCVOID)(uintptr_t)f.address, &mbi, sizeof(mbi)))
+            {
+                regionStart = (uint64_t)mbi.BaseAddress;
+                regionEnd = regionStart + mbi.RegionSize;
+                regionCode = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            }
+            else regionStart = regionEnd = 0;
+        }
+        f.code = regionCode;
+    }
+    return out;
+}
+
+std::vector<std::string> SymbolTable::LoadedModules() const
+{
+    std::lock_guard<std::mutex> lock(m_infoMutex);
+    std::vector<std::string> names;
+    for (const auto& l : m_loaded) names.push_back(l.name);
+    return names;
 }
 
 std::string SymbolTable::Status() const

@@ -36,6 +36,18 @@ public:
     // The address of "module!name" (module as listed: "kernel32.dll", or without ".dll").
     bool AddressOf(const std::string& module, const std::string& name, uint64_t& out, std::string* error = nullptr) const;
 
+    // Names containing `text` (any case; * and ? are wildcards) in `module` ("" = every module), at most
+    // `max` (`truncated` says there were more). Waits for the loader, so call it off the UI thread.
+    struct Found
+    {
+        std::string module, name;
+        uint64_t address = 0;
+        uint32_t size = 0;
+        bool code = false; // in executable memory (a function), else data
+    };
+    std::vector<Found> Search(const std::string& module, const std::string& text, size_t max, bool* truncated = nullptr) const;
+    std::vector<std::string> LoadedModules() const; // modules whose names are loaded
+
     // "Loading ntdll.dll (downloading)", "38 modules, 12 with PDBs", ...
     std::string Status() const;
 

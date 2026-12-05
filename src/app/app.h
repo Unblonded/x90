@@ -262,8 +262,37 @@ private:
     bool m_bpEditFocus = false;
     char m_bpEditBuf[64] = "";
     void DrawBreakpoints();
+    void DrawBreakpointList(const std::vector<BreakDebugger::Info>& bps, bool paused, uint64_t ip);
+    void DrawBreakpointLog();
     void DebuggerKeys();
     void ToggleBreakpoint(uint64_t a);
+    void AddDataBreak(uint64_t address, int size, bool write); // "break when written / accessed"
+    struct BpEdit // a breakpoint's condition / logged value being typed
+    {
+        bool init = false;
+        char cond[256] = "";
+        char value[256] = "";
+        std::string error;
+    };
+    std::map<std::string, BpEdit> m_bpEdits;
+    int m_bpTab = -1; // a tab to bring forward next frame (0 registers, 1 breakpoints)
+    bool m_bpLogFollow = true;
+    uint64_t m_bpLogSeen = 0;
+
+    // Symbols window: search the debug symbols by name.
+    bool m_showSymbols = false;
+    bool m_symFocus = false;
+    char m_symText[160] = "";
+    int m_symModule = 0; // 0 = all, else LoadedModules()[i - 1]
+    bool m_symCodeOnly = false;
+    double m_symChangedAt = 0;
+    std::string m_symQuery;
+    DWORD m_symPid = 0;
+    std::future<std::vector<SymbolTable::Found>> m_symFuture;
+    std::vector<SymbolTable::Found> m_symResults;
+    bool m_symTruncated = false, m_symTruncNext = false;
+    void DrawSymbols();
+    void OpenSymbols(const std::string& text = "");
     std::string CodeName(uint64_t a); // mod!Function+x where there's a symbol, else module+offset
     int m_debuggerMode = 0; // 0 = Windows debugger, 1 = VEH (injected)
     bool m_symbolsOn = true;       // debug symbols (PDBs, exports) for the attached game

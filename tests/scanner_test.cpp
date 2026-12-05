@@ -5,6 +5,7 @@
 //   - case-insensitive UTF-16: non-ASCII folds (É/é), unrelated units don't (Ł vs š)
 // Build and run: .\tests\build_scanner_test.ps1
 #include "scan/scanner.h"
+#include "code/bpexpr.h"
 
 #include <windows.h>
 #include <cstdio>
@@ -241,6 +242,68 @@ int main()
         CHECK(CustomTypeFromLine(CustomTypeToLine(xr), back) && back.xorKey == xr.xorKey && back.name == "XOR",
               "custom: line round trip");
         VirtualFree(mem, 0, MEM_RELEASE);
+    }
+
+    // 7. Breakpoint conditions: registers, typed reads, floats, precedence, names, errors.
+    {
+        TraceRegs r;
+        r.is64 = true;
+        r.gp[0] = 5;            // rax
+        r.gp[1] = 0x1234;       // rcx
+        r.gp[3] = 0;            // rbx -> the buffer below
+        r.ip = 0x7000;
+        static uint8_t mem[64] = {};
+        const float hp = 42.5f;
+        memcpy(mem + 0x30, &hp, 4);
+        const uint32_t gold = 1000;
+        memcpy(mem + 0x10, &gold, 4);
+        const uint64_t ptr = (uint64_t)(mem + 0x10);
+        memcpy(mem + 0x20, &ptr, 8);
+        r.gp[3] = (uint64_t)mem;
+        BpExpr::Reader read = [](uint64_t a, void* out, size_t n) { memcpy(out, (const void*)a, n); return true; };
+        BpExpr::Resolver names = [](const std::string& n, uint64_t& out) {
+            if (n == "game.exe") { out = 0x400000; return true; }
+            if (n == "kernel32!Sleep") { out = 0x77000010; return true; }
+            return false;
+        };
+        auto eval = [&](const char* text, bool& ok, std::string* err = nullptr) {
+            BpExpr e;
+            std::string error;
+            ok = e.Parse(text, true, names, error);
+            if (err) *err = error;
+            BpValue v;
+            if (ok) ok = e.Eval(r, read, v);
+            return v;
+        };
+        bool ok;
+        CHECK(eval("rax == 5", ok).Truthy() && ok, "bpexpr: rax == 5");
+        CHECK(!eval("rax == #6", ok).Truthy() && ok, "bpexpr: rax == #6 is false");
+        CHECK(eval("ecx == 1234", ok).i == 1 && ok, "bpexpr: hex default (ecx == 1234)");
+        CHECK(eval("cl == 34 && ch_x == 0", ok).i == 0 && !ok, "bpexpr: an unknown name fails to parse");
+        CHECK(eval("cl == 34", ok).i == 1 && ok, "bpexpr: 8-bit register");
+        CHECK(eval("1 + 2 * 3", ok).i == 7, "bpexpr: precedence");
+        CHECK(eval("(1 + 2) * 3", ok).i == 9, "bpexpr: parentheses");
+        CHECK(eval("float[rbx+30] < #50", ok).i == 1 && ok, "bpexpr: float read compare");
+        CHECK(eval("float[rbx+30] > 42.4 && float[rbx+30] < #42.6", ok).i == 1 && ok, "bpexpr: float literals");
+        CHECK(eval("dword[rbx+10] == #1000", ok).i == 1 && ok, "bpexpr: dword read");
+        CHECK(eval("dword[[rbx+20]] == #1000", ok).i == 1 && ok, "bpexpr: pointer then dword");
+        CHECK(eval("game.exe+10", ok).i == 0x400010 && ok, "bpexpr: module name");
+        CHECK(eval("rip == kernel32!Sleep - 0x76FF9010", ok).i == 1 && ok, "bpexpr: module!symbol");
+        CHECK(eval("!(rax != 5) || 0", ok).i == 1, "bpexpr: not / or");
+        CHECK(eval("-1 < 0", ok).i == 1, "bpexpr: signed compare");
+        CHECK(eval("rax << 4 | 1", ok).i == 0x51, "bpexpr: shift and or");
+        std::string err;
+        eval("rax ==", ok, &err);
+        CHECK(!ok && !err.empty(), "bpexpr: incomplete expression is an error");
+        eval("[rax", ok, &err);
+        CHECK(!ok && err.find("[") != std::string::npos, "bpexpr: unclosed bracket names the bracket");
+        BpExpr empty;
+        CHECK(empty.Parse("   ", true, names, err) && empty.Empty(), "bpexpr: blank is no condition");
+        BpExpr bad;
+        bad.Parse("dword[0]", true, names, err);
+        BpValue v;
+        BpExpr::Reader fail = [](uint64_t, void*, size_t) { return false; };
+        CHECK(!bad.Eval(r, fail, v), "bpexpr: unreadable memory makes evaluation fail");
     }
 
     printf("%d passed, %d failed\n", g_pass, g_fail);

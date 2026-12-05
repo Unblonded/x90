@@ -994,7 +994,7 @@ void HexView::DrawDisasm(Process& proc)
                 ToggleBookmark(proc, a);
             ImGui::Separator();
             if (onToggleBreakpoint &&
-                ImGui::MenuItem(isBreakpoint && isBreakpoint(a) ? ICON_STOP "  Remove breakpoint" : ICON_STOP "  Breakpoint", "F2", false, ok))
+                ImGui::MenuItem(isBreakpoint && isBreakpoint(a) ? ICON_BREAKPOINT "  Remove breakpoint" : ICON_BREAKPOINT "  Breakpoint", "F2", false, ok))
                 onToggleBreakpoint(a);
             if (drawCodeMenu) drawCodeMenu(a, ok ? text : nullptr);
             if (onFindAccess)

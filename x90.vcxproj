@@ -107,6 +107,8 @@
     <ClCompile Include="src\core\symbols.cpp" />
     <ClCompile Include="src\code\tracer.cpp" />
     <ClCompile Include="src\code\breakdbg.cpp" />
+    <ClCompile Include="src\code\bpexpr.cpp" />
+    <ClCompile Include="src\app\symbolsview.cpp" />
     <ClCompile Include="src\app\breakview.cpp" />
     <ClCompile Include="src\code\vehtracer.cpp" />
     <ClCompile Include="src\code\codefilter.cpp" />
@@ -177,6 +179,7 @@
     <ClInclude Include="src\core\parallel.h" />
     <ClInclude Include="src\code\tracer.h" />
     <ClInclude Include="src\code\breakdbg.h" />
+    <ClInclude Include="src\code\bpexpr.h" />
     <ClInclude Include="src\code\vehtracer.h" />
     <ClInclude Include="src\code\codefilter.h" />
     <ClInclude Include="src\code\veh_ipc.h" />

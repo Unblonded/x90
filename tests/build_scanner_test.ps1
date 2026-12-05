@@ -16,7 +16,7 @@ $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
 if (-not (Test-Path $vcvars)) { throw 'vcvarsall.bat not found' }
 
 $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX'
-$src = @('tests\scanner_test.cpp', 'src\scan\scanner.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp') |
+$src = @('tests\scanner_test.cpp', 'src\scan\scanner.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp', 'src\code\bpexpr.cpp') |
     ForEach-Object { "`"$(Join-Path $root $_)`"" }
 $bat = Join-Path $out 'build_scanner_x64.bat'
 "@call `"$vcvars`" x64 >nul`r`ncd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:scanner_test.exe /link user32.lib advapi32.lib`r`n" |
