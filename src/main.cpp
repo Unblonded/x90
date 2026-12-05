@@ -145,6 +145,33 @@ static void CleanupDeviceD3D()
     SafeRelease(g_device);
 }
 
+// Small RGBA images for the UI (process icons). Declared in ui/ui.h.
+ImTextureID MakeTextureRGBA(const void* pixels, int w, int h)
+{
+    if (!g_device || !pixels || w <= 0 || h <= 0) return ImTextureID{};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = (UINT)w;
+    td.Height = (UINT)h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{ pixels, (UINT)w * 4, 0 };
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&td, &sd, &tex))) return ImTextureID{};
+    ID3D11ShaderResourceView* srv = nullptr;
+    g_device->CreateShaderResourceView(tex, nullptr, &srv);
+    tex->Release();
+    return (ImTextureID)srv;
+}
+
+void FreeTexture(ImTextureID id)
+{
+    if (id) ((ID3D11ShaderResourceView*)id)->Release();
+}
+
 // Thickness of the invisible sizing frame; also how far a maximized window overhangs the monitor.
 static int FrameThickness(HWND hWnd)
 {
@@ -603,7 +630,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             ICON_OPEN, ICON_ADD, ICON_SETTINGS, ICON_PIN, ICON_FLASH, ICON_PULSE, ICON_WARNING, ICON_INFO,
             ICON_ERROR, ICON_CHECK, ICON_LAYERS, ICON_EYE, ICON_EDIT, ICON_WIN_MIN, ICON_WIN_MAX, ICON_WIN_RESTORE, ICON_WIN_CLOSE,
             ICON_KEYBOARD, ICON_FILTER, ICON_FINGERPRINT, ICON_POINTER, ICON_CHART, ICON_SPEED, ICON_MONITOR,
-            ICON_PACKAGE, ICON_TEXT, ICON_SLIDERS, ICON_PAGE, ICON_BOOKS,
+            ICON_PACKAGE, ICON_TEXT, ICON_SLIDERS, ICON_PAGE, ICON_BOOKS, ICON_BOOKMARK, ICON_CHEVRON_DOWN,
         };
         ImFontGlyphRangesBuilder rb;
         for (const char* s : kIcons) rb.AddText(s);

@@ -2,6 +2,7 @@
 #include "core/strutil.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -26,12 +27,112 @@ const char* ValueTypeName(ValueType t)
     case ValueType::String: return "String (ASCII)";
     case ValueType::WString: return "String (UTF-16)";
     case ValueType::ByteArray: return "Array of Bytes";
-    default: return "?";
+    default:
+        if (IsCustom(t))
+        {
+            static const char* const unnamed[] = { "Custom 1", "Custom 2", "Custom 3", "Custom 4",
+                                                   "Custom 5", "Custom 6", "Custom 7", "Custom 8" };
+            const CustomType& c = CustomTypeDef(t);
+            return c.used && !c.name.empty() ? c.name.c_str() : unnamed[(int)t - (int)ValueType::Custom1];
+        }
+        return "?";
     }
 }
 
-bool IsNumeric(ValueType t) { return t <= ValueType::Double; }
-bool IsFloat(ValueType t) { return t == ValueType::Float || t == ValueType::Double; }
+bool IsCustom(ValueType t) { return t >= ValueType::Custom1 && t <= ValueType::Custom8; }
+
+CustomType& CustomTypeDef(ValueType t)
+{
+    static CustomType slots[kCustomTypeSlots];
+    const int i = (int)t - (int)ValueType::Custom1;
+    return slots[i >= 0 && i < kCustomTypeSlots ? i : 0];
+}
+
+ValueType CustomSlot(int i) { return (ValueType)((int)ValueType::Custom1 + i); }
+
+bool IsTypeListed(ValueType t) { return !IsCustom(t) || CustomTypeDef(t).used; }
+
+ValueType CustomTypeByName(const std::string& name)
+{
+    for (int i = 0; i < kCustomTypeSlots; i++)
+    {
+        const CustomType& c = CustomTypeDef(CustomSlot(i));
+        if (c.used && _stricmp(c.name.c_str(), name.c_str()) == 0) return CustomSlot(i);
+    }
+    return ValueType::Count;
+}
+
+std::string CustomTypeToLine(const CustomType& c)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "|%s|%d|%llX|%.17g|%.17g", ValueTypeName(c.base), c.bigEndian ? 1 : 0,
+             (unsigned long long)c.xorKey, c.scale, c.offset);
+    return c.name + buf;
+}
+
+bool CustomTypeFromLine(const std::string& line, CustomType& c)
+{
+    std::vector<std::string> f;
+    std::stringstream ss(line);
+    for (std::string part; std::getline(ss, part, '|');) f.push_back(Trim(part));
+    if (f.size() < 6 || f[0].empty()) return false;
+    CustomType n;
+    n.name = f[0];
+    bool found = false;
+    for (int t = 0; t <= (int)ValueType::Double && !found; t++)
+        if (_stricmp(ValueTypeName((ValueType)t), f[1].c_str()) == 0) n.base = (ValueType)t, found = true;
+    if (!found) return false;
+    n.bigEndian = f[2] == "1";
+    if (!ParseHexU64(f[3], n.xorKey)) return false;
+    char* end = nullptr;
+    n.scale = strtod(f[4].c_str(), &end);
+    if (*end || n.scale == 0 || !std::isfinite(n.scale)) return false;
+    n.offset = strtod(f[5].c_str(), &end);
+    if (*end || !std::isfinite(n.offset)) return false;
+    n.used = true;
+    c = n;
+    return true;
+}
+
+namespace
+{
+// A custom type that only reorders / XORs the bytes keeps its base type's integer formatting.
+bool CustomIsPlain(const CustomType& c) { return c.scale == 1.0 && c.offset == 0.0; }
+
+// Stored bytes <-> the base type's own bytes (the XOR and byte order undone / applied).
+void CustomUnmix(const CustomType& c, const uint8_t* in, uint8_t* out, size_t n)
+{
+    for (size_t i = 0; i < n; i++) out[i] = in[i] ^ (uint8_t)(i < 8 ? c.xorKey >> (8 * i) : 0);
+    if (c.bigEndian) std::reverse(out, out + n);
+}
+void CustomMix(const CustomType& c, uint8_t* p, size_t n)
+{
+    if (c.bigEndian) std::reverse(p, p + n);
+    for (size_t i = 0; i < n && i < 8; i++) p[i] ^= (uint8_t)(c.xorKey >> (8 * i));
+}
+
+// "1.5" means 1.5 give or take half its last typed digit: the tolerance a typed decimal implies.
+double TypedTolerance(const std::string& text)
+{
+    const size_t ePos = text.find_first_of("eE");
+    const std::string mant = text.substr(0, ePos);
+    const size_t dot = mant.find('.');
+    int decimals = dot == std::string::npos ? 0 : (int)(mant.size() - dot - 1);
+    if (ePos != std::string::npos) decimals -= atoi(text.c_str() + ePos + 1);
+    return 0.5 * std::pow(10.0, -decimals);
+}
+} // namespace
+
+bool IsNumeric(ValueType t) { return t <= ValueType::Double || IsCustom(t); }
+bool IsFloat(ValueType t)
+{
+    if (IsCustom(t))
+    {
+        const CustomType& c = CustomTypeDef(t);
+        return !CustomIsPlain(c) || IsFloat(c.base);
+    }
+    return t == ValueType::Float || t == ValueType::Double;
+}
 
 size_t ValueTypeSize(ValueType t)
 {
@@ -41,7 +142,7 @@ size_t ValueTypeSize(ValueType t)
     case ValueType::Int16: case ValueType::UInt16: return 2;
     case ValueType::Int32: case ValueType::UInt32: case ValueType::Float: return 4;
     case ValueType::Int64: case ValueType::UInt64: case ValueType::Double: return 8;
-    default: return 0;
+    default: return IsCustom(t) ? ValueTypeSize(CustomTypeDef(t).base) : 0;
     }
 }
 
@@ -155,12 +256,7 @@ ParsedValue ParseValue(ValueType t, const std::string& textIn, bool hexInput)
         if (*end != 0) return pv;
         // Tolerance follows the precision the user typed: "1.5" matches [1.45, 1.55).
         // With an exponent ("1.5e3", "1e-5") the last typed digit is worth 10^(exp - decimals).
-        const size_t ePos = text.find_first_of("eE");
-        const std::string mant = text.substr(0, ePos);
-        const size_t dot = mant.find('.');
-        int decimals = dot == std::string::npos ? 0 : (int)(mant.size() - dot - 1);
-        if (ePos != std::string::npos) decimals -= atoi(text.c_str() + ePos + 1);
-        pv.floatTolerance = 0.5 * std::pow(10.0, -decimals);
+        pv.floatTolerance = TypedTolerance(text);
         if (t == ValueType::Float) PutBytes<float>(pv, (float)d);
         else PutBytes<double>(pv, d);
         return pv;
@@ -208,8 +304,41 @@ ParsedValue ParseValue(ValueType t, const std::string& textIn, bool hexInput)
         return pv;
     }
     default:
-        return pv;
+        break;
     }
+    if (!IsCustom(t)) return pv;
+    // A custom type: the base type's bytes for the stored number, then the byte order and XOR applied.
+    const CustomType& c = CustomTypeDef(t);
+    const size_t n = ValueTypeSize(c.base);
+    if (CustomIsPlain(c)) pv = ParseValue(c.base, text, hexInput);
+    else
+    {
+        if (text.empty()) return pv;
+        char* end = nullptr;
+        const double shown = strtod(text.c_str(), &end);
+        if (*end != 0 || !std::isfinite(shown)) return pv;
+        const double raw = (shown - c.offset) / c.scale;
+        pv.floatTolerance = TypedTolerance(text);
+        if (IsFloat(c.base))
+        {
+            if (c.base == ValueType::Float) PutBytes<float>(pv, (float)raw);
+            else PutBytes<double>(pv, raw);
+        }
+        else
+        {
+            // The nearest whole number the base type can hold.
+            const double r = std::round(raw);
+            char num[64];
+            snprintf(num, sizeof(num), "%.0f", r);
+            ParsedValue iv = ParseValue(c.base, num, false);
+            if (!iv.ok) return pv;
+            pv.bytes = iv.bytes;
+            pv.mask = iv.mask;
+            pv.ok = true;
+        }
+    }
+    if (pv.ok && pv.bytes.size() == n) CustomMix(c, pv.bytes.data(), n);
+    return pv;
 }
 
 std::string FormatValue(ValueType t, const uint8_t* p, size_t size, bool hex)
@@ -269,8 +398,16 @@ std::string FormatValue(ValueType t, const uint8_t* p, size_t size, bool hex)
     case ValueType::ByteArray:
         return BytesToHex(p, size);
     default:
-        return "?";
+        break;
     }
+    if (!IsCustom(t)) return "?";
+    const CustomType& c = CustomTypeDef(t);
+    if (hex) return BytesToHex(p, need); // the stored bytes as they are
+    uint8_t plain[8];
+    CustomUnmix(c, p, plain, need);
+    if (CustomIsPlain(c)) return FormatValue(c.base, plain, need, false);
+    snprintf(buf, sizeof(buf), "%.10g", NumericAsDouble(c.base, plain) * c.scale + c.offset);
+    return buf;
 }
 
 double NumericAsDouble(ValueType t, const uint8_t* p)
@@ -287,6 +424,31 @@ double NumericAsDouble(ValueType t, const uint8_t* p)
     case ValueType::UInt64: { uint64_t v; memcpy(&v, p, 8); return (double)v; }
     case ValueType::Float: { float v; memcpy(&v, p, 4); return v; }
     case ValueType::Double: { double v; memcpy(&v, p, 8); return v; }
-    default: return 0.0;
+    default:
+        if (IsCustom(t))
+        {
+            const CustomType& c = CustomTypeDef(t);
+            uint8_t plain[8];
+            CustomUnmix(c, p, plain, ValueTypeSize(c.base));
+            return NumericAsDouble(c.base, plain) * c.scale + c.offset;
+        }
+        return 0.0;
     }
+}
+
+ParsedValue ParseNamedValue(ValueType t, const std::string& value)
+{
+    const bool hex = value.size() > 2 && value[0] == '0' && (value[1] == 'x' || value[1] == 'X') && !IsFloat(t);
+    return ParseValue(t, hex ? value.substr(2) : value, hex);
+}
+
+const NamedValue* MatchNamedValue(ValueType t, const std::vector<NamedValue>& names, const uint8_t* data, size_t size)
+{
+    if (!IsNumeric(t)) return nullptr;
+    for (const auto& n : names)
+    {
+        const ParsedValue v = ParseNamedValue(t, n.value);
+        if (v.ok && v.bytes.size() <= size && memcmp(v.bytes.data(), data, v.bytes.size()) == 0) return &n;
+    }
+    return nullptr;
 }

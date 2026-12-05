@@ -33,7 +33,10 @@
     <ClCompile Include="src\core\target.cpp"><Filter>src\core</Filter></ClCompile>
     <ClCompile Include="src\scan\scanner.cpp"><Filter>src\scan</Filter></ClCompile>
     <ClCompile Include="src\core\values.cpp"><Filter>src\core</Filter></ClCompile>
+    <ClCompile Include="src\core\symbols.cpp"><Filter>src\core</Filter></ClCompile>
     <ClCompile Include="src\code\tracer.cpp"><Filter>src\code</Filter></ClCompile>
+    <ClCompile Include="src\code\breakdbg.cpp"><Filter>src\code</Filter></ClCompile>
+    <ClCompile Include="src\app\breakview.cpp"><Filter>src\app</Filter></ClCompile>
     <ClCompile Include="src\code\codefilter.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\app\codefilterview.cpp"><Filter>src\app</Filter></ClCompile>
     <ClCompile Include="src\code\decompiler.cpp"><Filter>src\code</Filter></ClCompile>
@@ -67,9 +70,11 @@
     <ClInclude Include="src\core\target.h"><Filter>src\core</Filter></ClInclude>
     <ClInclude Include="src\scan\scanner.h"><Filter>src\scan</Filter></ClInclude>
     <ClInclude Include="src\core\values.h"><Filter>src\core</Filter></ClInclude>
+    <ClInclude Include="src\core\symbols.h"><Filter>src\core</Filter></ClInclude>
     <ClInclude Include="src\core\strutil.h"><Filter>src\core</Filter></ClInclude>
     <ClInclude Include="src\core\parallel.h"><Filter>src\core</Filter></ClInclude>
     <ClInclude Include="src\code\tracer.h"><Filter>src\code</Filter></ClInclude>
+    <ClInclude Include="src\code\breakdbg.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\decompiler.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\patches.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\detour.h"><Filter>src\code</Filter></ClInclude>

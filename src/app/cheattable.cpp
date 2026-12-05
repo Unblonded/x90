@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <sstream>
 
@@ -164,6 +165,7 @@ void WriteEntries(std::ostringstream& o, const std::vector<CtEntry>& v, int dept
             if (e.type == ValueType::String || e.type == ValueType::WString || e.type == ValueType::ByteArray)
                 o << in << "length = " << e.length << "\n";
             if (e.hex) o << in << "hex = 1\n";
+            for (const auto& opt : e.options) o << in << "option = " << opt.value << " " << Escape(opt.name) << "\n";
             break;
         case CtKind::Asm:
             block("script", e.script);
@@ -184,6 +186,21 @@ std::string SerializeTable(const CheatTable& t)
     if (!t.author.empty()) o << "author = " << Escape(t.author) << "\n";
     if (!t.game.empty()) o << "game = " << Escape(t.game) << "\n";
     if (!t.about.empty()) o << "about = " << Escape(t.about) << "\n";
+    // The custom types its values use, so the table reads the same on another machine.
+    {
+        bool used[kCustomTypeSlots] = {};
+        std::function<void(const std::vector<CtEntry>&)> walk = [&](const std::vector<CtEntry>& v) {
+            for (const auto& e : v)
+            {
+                if (e.kind == CtKind::Value && IsCustom(e.type)) used[(int)e.type - (int)ValueType::Custom1] = true;
+                walk(e.children);
+            }
+        };
+        walk(t.entries);
+        for (int i = 0; i < kCustomTypeSlots; i++)
+            if (used[i] && CustomTypeDef(CustomSlot(i)).used)
+                o << "customtype = " << Escape(CustomTypeToLine(CustomTypeDef(CustomSlot(i)))) << "\n";
+    }
     if (!t.checked.module.empty())
     {
         // timestamp imagesize date total ok ambiguous missing module (last: it may hold spaces), then the
@@ -308,6 +325,18 @@ bool ParseTable(const std::string& text, CheatTable& out, std::string& error)
             else if (key == "author") t.author = val;
             else if (key == "game") t.game = val;
             else if (key == "about") t.about = val;
+            else if (key == "customtype")
+            {
+                // Adopted when there's no custom type of that name yet (yours wins when there is).
+                CustomType ct;
+                if (CustomTypeFromLine(val, ct) && CustomTypeByName(ct.name) == ValueType::Count)
+                    for (int i = 0; i < kCustomTypeSlots; i++)
+                        if (!CustomTypeDef(CustomSlot(i)).used)
+                        {
+                            CustomTypeDef(CustomSlot(i)) = ct;
+                            break;
+                        }
+            }
             else if (key == "signatures")
             {
                 std::istringstream ss(val);
@@ -327,11 +356,24 @@ bool ParseTable(const std::string& text, CheatTable& out, std::string& error)
         {
             bool found = false;
             for (int i = 0; i < (int)ValueType::Count && !found; i++)
-                if (Lower(ValueTypeName((ValueType)i)) == Lower(val)) { cur->type = (ValueType)i; found = true; }
+                if (IsTypeListed((ValueType)i) && Lower(ValueTypeName((ValueType)i)) == Lower(val))
+                {
+                    cur->type = (ValueType)i;
+                    found = true;
+                }
             if (!found) return fail("unknown value type '" + val + "'");
         }
         else if (key == "length") cur->length = std::clamp(atoi(val.c_str()), 1, 4096);
         else if (key == "hex") cur->hex = val == "1" || Lower(val) == "true";
+        else if (key == "option")
+        {
+            // "option = 1 On": the value, then its name (which may hold spaces).
+            const size_t s = val.find_first_of(" \t");
+            CtOption opt;
+            opt.value = val.substr(0, s);
+            opt.name = s == std::string::npos ? "" : Trim(val.substr(s));
+            if (!opt.value.empty()) cur->options.push_back(std::move(opt));
+        }
         else if (key == "hooks" && !Trim(val).empty()) oldHooks[cur->id] = val;
         // unknown entry fields are ignored too
     }

@@ -3,11 +3,13 @@
 #include "ui/glass.h"
 #include "ui/icons.h"
 #include "imgui.h"
+#include "core/values.h"
 
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 // Icon + label; the ### part is the stable window ID used by the layout and the .ini.
 inline const char* const kWinScanner = ICON_SEARCH "  Scanner###Scanner";
@@ -24,6 +26,7 @@ inline const char* const kWinCppHook = ICON_CODE "  Scripts###C++ Hooks";
 inline const char* const kWinCppOutput = ICON_LOG "  C++ Output###C++ Output";
 inline const char* const kWinHookGuide = ICON_HELP "  Scripting Guide###C++ Hooks Guide";
 inline const char* const kWinDebugger = ICON_PULSE "  Debugger###Debugger";
+inline const char* const kWinBreak = ICON_STOP "  Breakpoints###Breakpoints";
 inline const char* const kWinStruct = ICON_LAYERS "  Structures###Structures";
 inline const char* const kWinSpeed = ICON_SPEED "  Speedhack###Speedhack";
 inline const char* const kWinOverlay = ICON_MONITOR "  FPS Overlay###FPS Overlay";
@@ -68,3 +71,9 @@ inline std::string HumanSize(uint64_t b)
 
 // Open / save dialogs (app.cpp). `path` is the suggested name in, the chosen file out.
 bool PickFile(void* owner, bool save, const wchar_t* filter, const wchar_t* defExt, std::wstring& path);
+
+// Named values (tableview.cpp), shared by the address list and the cheat table.
+// The rows of value + name with Add / remove; true when something changed.
+bool NamedValuesEditor(ValueType t, std::vector<NamedValue>& names);
+// One row per name to click; `current` is the value now there. True (and `out` set) on a pick.
+bool NamedValuesPicker(ValueType t, const std::vector<NamedValue>& names, const ParsedValue& current, ParsedValue& out);

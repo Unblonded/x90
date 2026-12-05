@@ -25,6 +25,7 @@ bool CompareNeedsPrevious(ScanCompare c);
 struct ScanOptions
 {
     ValueType type = ValueType::Int32;
+    bool allTypes = false;      // "All": byte, 2, 4 and 8 byte ints, float and double at once (type unused)
     ScanCompare compare = ScanCompare::Exact;
     std::string value1;
     std::string value2;
@@ -97,9 +98,17 @@ struct ResultChunk
     bool dense = false;
 };
 
+// The number types an "All" scan looks for.
+inline constexpr ValueType kAllScanTypes[] = { ValueType::UInt8, ValueType::Int16, ValueType::Int32,
+                                               ValueType::Int64, ValueType::Float, ValueType::Double };
+
 struct ScanState
 {
     bool valid = false;
+    // An "All" scan: one part per number type that can still match, each a complete scan of its own;
+    // results run through the parts in order. The fields below describe a single-type scan only.
+    bool all = false;
+    std::vector<std::unique_ptr<ScanState>> parts;
     bool snapshot = false;   // "unknown initial value": every readable slot is a candidate
     ValueType type = ValueType::Int32;
     size_t valueSize = 4;
@@ -110,13 +119,18 @@ struct ScanState
     uint64_t scanNumber = 0;
 
     size_t Count() const { return (size_t)total; }
-    // Result i: its address and the value recorded when it was scanned (valueSize bytes).
+    // Result i: its address and the value recorded when it was scanned (SizeAt(i) bytes).
     bool At(size_t i, uint64_t& address, const uint8_t** previous = nullptr) const;
     uint64_t Address(size_t i) const { uint64_t a = 0; At(i, a); return a; }
+    // Result i's type and size: the scan's own, or in an "All" scan its part's.
+    ValueType TypeAt(size_t i) const { const ScanState* p = PartOf(i); return p ? p->type : type; }
+    size_t SizeAt(size_t i) const { const ScanState* p = PartOf(i); return p ? p->valueSize : valueSize; }
+    // The part holding result i (i made relative to it); null for a single-type scan.
+    const ScanState* PartOf(size_t& i) const;
     // Bytes the results hold in RAM (the index, plus the arrays when not in a temp file).
     size_t MemoryBytes() const;
     // Bytes of the arrays kept in the temp file.
-    size_t DiskBytes() const { return store && store->OnDisk() ? (size_t)store->Size() : 0; }
+    size_t DiskBytes() const;
     size_t StoredBytes() const { return store ? (size_t)store->Size() : 0; }
 
     const uint8_t* Mem(const ResultChunk& c) const { return store->Data() + c.at; }
@@ -162,6 +176,9 @@ public:
 private:
     void RunFirst(const Process* proc, ScanOptions opts);
     void RunNext(const Process* proc, ScanOptions opts);
+    // One scan of one type: a new state, or null (and `err`) when it failed or was cancelled.
+    std::unique_ptr<ScanState> FirstPass(const Process* proc, const ScanOptions& o, std::string& err);
+    std::unique_ptr<ScanState> NextPass(const Process* proc, const ScanState& old, const ScanOptions& o, std::string& err);
     void Finish(std::unique_ptr<ScanState> st, double ms, const std::string& err);
 
     ScanState m_state;
@@ -177,6 +194,7 @@ private:
     std::atomic<bool> m_cancel{ false };
     std::atomic<uint64_t> m_done{ 0 };
     std::atomic<uint64_t> m_total{ 1 };
+    std::atomic<int> m_pass{ 0 }, m_passes{ 1 }; // "All" scans run one pass per type
     double m_lastMs = 0;
     std::string m_lastError;
     bool m_keepUndo = true;

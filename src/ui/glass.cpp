@@ -341,6 +341,19 @@ void AsmLogo(ImDrawList* dl, ImVec2 p0, float s, ImFont* mono)
                       IM_COL32(238, 238, 238, 170));
 }
 
+bool SegmentedButton(const char* label, bool on)
+{
+    if (on)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+    }
+    else ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    const bool pressed = ImGui::Button(label);
+    ImGui::PopStyleColor(on ? 2 : 1);
+    return pressed;
+}
+
 bool AccentButton(const char* label, const ImVec2& sizeArg)
 {
     ImGuiContext& g = *GImGui;

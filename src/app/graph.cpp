@@ -155,7 +155,7 @@ void App::DrawGraph()
     if (ImGui::BeginCombo("##gtype", ValueTypeName(m_graphType)))
     {
         for (int t = 0; t < (int)ValueType::Count; t++)
-            if (IsNumeric((ValueType)t) && ImGui::Selectable(ValueTypeName((ValueType)t), m_graphType == (ValueType)t))
+            if (IsNumeric((ValueType)t) && IsTypeListed((ValueType)t) && ImGui::Selectable(ValueTypeName((ValueType)t), m_graphType == (ValueType)t))
                 m_graphType = (ValueType)t;
         ImGui::EndCombo();
     }

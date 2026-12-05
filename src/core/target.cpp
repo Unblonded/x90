@@ -2,6 +2,8 @@
 #include "core/values.h"
 
 #include <tlhelp32.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -118,9 +120,28 @@ static bool QueryIs64(HANDLE h)
     return !wow;
 }
 
+// Each process's main window title: the first visible, titled, unowned top-level window it has
+// (what the taskbar would show).
+static BOOL CALLBACK CollectWindowTitle(HWND hwnd, LPARAM lp)
+{
+    auto& titles = *(std::vector<std::pair<DWORD, std::string>>*)lp;
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER)) return TRUE;
+    if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    BOOL cloaked = FALSE; // hidden UWP / other-desktop windows
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
+    wchar_t buf[256];
+    if (GetWindowTextW(hwnd, buf, 256) <= 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    titles.push_back({ pid, WideToUtf8(buf) });
+    return TRUE;
+}
+
 std::vector<ProcessInfo> Process::Enumerate()
 {
     std::vector<ProcessInfo> list;
+    std::vector<std::pair<DWORD, std::string>> titles;
+    EnumWindows(CollectWindowTitle, (LPARAM)&titles);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return list;
     PROCESSENTRY32W pe{ sizeof(pe) };
@@ -137,11 +158,20 @@ std::vector<ProcessInfo> Process::Enumerate()
             if (h)
             {
                 info.is64 = QueryIs64(h);
+                wchar_t path[MAX_PATH];
+                DWORD len = MAX_PATH;
+                if (QueryFullProcessImageNameW(h, 0, path, &len)) info.path = WideToUtf8(path);
                 CloseHandle(h);
             }
             else
             {
                 info.accessible = false;
+            }
+            for (const auto& t : titles)
+            {
+                if (t.first != info.pid) continue;
+                info.title = t.second;
+                break;
             }
             if (info.pid != 0) list.push_back(std::move(info));
         } while (Process32NextW(snap, &pe));
@@ -188,6 +218,7 @@ bool Process::Open(DWORD pid, std::string& error)
 
 void Process::Close()
 {
+    m_symbols.Stop(); // uses the handle
     if (m_handle)
     {
         if (m_suspended) Resume();
@@ -339,6 +370,7 @@ void Process::RefreshModules()
         CloseHandle(snap);
     }
     std::sort(mods.begin(), mods.end(), [](const ModuleInfo& a, const ModuleInfo& b) { return a.base < b.base; });
+    if (m_symbols.Running()) m_symbols.Sync(mods);
     std::lock_guard<std::mutex> lock(m_modMutex);
     m_modules = std::move(mods);
 }
@@ -576,6 +608,26 @@ struct ExprParser
         }
     }
 
+    // After a module's name: "!Function" is a debug symbol in it. 0 = no '!', 1 = resolved, -1 = failed.
+    int SymbolAfter(const std::string& module, uint64_t& out)
+    {
+        if (pos >= s.size() || s[pos] != '!') return 0;
+        const size_t b = ++pos;
+        while (pos < s.size() && (isalnum((unsigned char)s[pos]) || strchr("_@?$:~", s[pos]))) pos++;
+        if (pos == b)
+        {
+            Fail("Expected a function name after '!'");
+            return -1;
+        }
+        std::string err;
+        if (!proc.Symbols().AddressOf(module, s.substr(b, pos - b), out, &err))
+        {
+            Fail(err);
+            return -1;
+        }
+        return 1;
+    }
+
     bool ParseFactor(uint64_t& out)
     {
         SkipWs();
@@ -623,6 +675,7 @@ struct ExprParser
         {
             size_t bestLen = 0;
             uint64_t bestBase = 0;
+            std::string bestName;
             for (const ModuleInfo& mi : proc.Modules())
             {
                 const size_t n = mi.name.size();
@@ -631,11 +684,14 @@ struct ExprParser
                 if (isalnum((unsigned char)next) || next == '_' || next == '.') continue;
                 bestLen = n;
                 bestBase = mi.base;
+                bestName = mi.name;
             }
             if (bestLen)
             {
                 pos += bestLen;
-                out = bestBase;
+                const int sym = SymbolAfter(bestName, out);
+                if (sym < 0) return false;
+                if (sym == 0) out = bestBase;
                 return true;
             }
         }
@@ -646,6 +702,15 @@ struct ExprParser
         // test-prog.exe: a dash between two words that aren't numbers is part of the name.
         pos = DashedNameEnd(s, start, pos);
         std::string tok = s.substr(start, pos - start);
+
+        // kernel32!CreateFileW: the module may be written without its extension.
+        if (pos < s.size() && s[pos] == '!')
+        {
+            ModuleInfo sm;
+            if (!proc.FindModule(tok, sm) && !proc.FindModule(tok + ".dll", sm) && !proc.FindModule(tok + ".exe", sm))
+                return Fail("Module '" + tok + "' isn't loaded in this process");
+            return SymbolAfter(sm.name, out) > 0;
+        }
 
         // A module name that isn't loaded (yet): say so, rather than "unknown symbol".
         if (tok.find('-') != std::string::npos ||

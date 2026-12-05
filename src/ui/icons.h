@@ -56,6 +56,8 @@
 #define ICON_SLIDERS      "\xee\xa7\xa9" // U+E9E9
 #define ICON_PAGE         "\xee\x9f\x83" // U+E7C3
 #define ICON_BOOKS        "\xee\xa3\xb1" // U+E8F1
+#define ICON_BOOKMARK     "\xee\xa2\xa4" // U+E8A4
+#define ICON_CHEVRON_DOWN "\xee\x9c\x8d" // U+E70D
 #define ICON_WIN_MIN      "\xee\xa4\xa1" // U+E921
 #define ICON_WIN_MAX      "\xee\xa4\xa2" // U+E922
 #define ICON_WIN_RESTORE  "\xee\xa4\xa3" // U+E923

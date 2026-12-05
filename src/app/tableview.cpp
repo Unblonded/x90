@@ -17,6 +17,7 @@
 #include <fstream>
 #include <sstream>
 #include <functional>
+#include <optional>
 #include <set>
 
 namespace
@@ -428,6 +429,7 @@ void App::TableAddWatches(bool selectedOnly)
         e.type = w.type;
         e.length = w.length;
         e.hex = w.hex;
+        e.options = w.names;
         m_table.entries.push_back(std::move(e));
         n++;
     }
@@ -1159,7 +1161,10 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
             {
                 ImGui::Separator();
                 if (ImGui::MenuItem(ICON_ADD "  Add to address list"))
+                {
                     AddWatchExpr(e.address, e.name, e.type, e.length, e.hex);
+                    m_watches.back().names = e.options;
+                }
                 if (ImGui::MenuItem(ICON_COPY "  Copy address")) ImGui::SetClipboardText(e.address.c_str());
                 ImGui::SetItemTooltip("%s", e.address.c_str());
                 if (ImGui::MenuItem(ICON_COPY "  Copy resolved address")) ImGui::SetClipboardText(ToHex(at).c_str());
@@ -1227,16 +1232,25 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
             if (m_proc.IsOpen() && EvaluateAddress(m_proc, e.address, a) && m_proc.ReadExact(a, buf.data(), buf.size()))
             {
                 std::string text = FormatValue(e.type, buf.data(), buf.size(), e.hex);
-                if (m_mono) ImGui::PushFont(m_mono);
-                ImGui::Selectable((text + "##val").c_str(), false, ImGuiSelectableFlags_AllowDoubleClick);
-                if (m_mono) ImGui::PopFont();
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
+                // Named values show the name (the number when none matches); one click lists them.
+                const bool named = !e.options.empty() && IsNumeric(e.type);
+                const CtOption* opt = named ? MatchNamedValue(e.type, e.options, buf.data(), buf.size()) : nullptr;
+                const std::string shown = named ? (opt ? opt->name : text) + "  " ICON_CHEVRON_DOWN : text;
+                if (m_mono && !opt) ImGui::PushFont(m_mono);
+                ImGui::Selectable((shown + "##val").c_str(), false, ImGuiSelectableFlags_AllowDoubleClick);
+                if (m_mono && !opt) ImGui::PopFont();
+                if (ImGui::IsItemHovered() && (ImGui::IsMouseDoubleClicked(0) || (named && ImGui::IsMouseClicked(0))))
                 {
                     m_tableEditId = e.id;
                     snprintf(m_tableEditBuf, sizeof(m_tableEditBuf), "%s", text.c_str());
                     m_tableOpenEdit = true;
                 }
-                ImGui::SetItemTooltip("%s  (%s)\nDouble-click to change", AddrText(a).c_str(), ValueTypeName(e.type));
+                if (opt)
+                    ImGui::SetItemTooltip("%s = %s\n%s  (%s)\nClick to pick another", opt->name.c_str(), text.c_str(),
+                                          AddrText(a).c_str(), ValueTypeName(e.type));
+                else
+                    ImGui::SetItemTooltip("%s  (%s)\n%s to change", AddrText(a).c_str(), ValueTypeName(e.type),
+                                          named ? "Click" : "Double-click");
             }
             else
                 ImGui::TextDisabled(m_proc.IsOpen() ? "??" : "-");
@@ -1560,6 +1574,7 @@ void App::TableSelectedToWatches()
         if (e.kind == CtKind::Value && TableIsSel(e.id))
         {
             AddWatchExpr(e.address, e.name, e.type, e.length, e.hex);
+            m_watches.back().names = e.options;
             n++;
         }
     });
@@ -1670,7 +1685,7 @@ void App::TableBatchPanel()
         if (ImGui::BeginCombo("Type##batch", same ? ValueTypeName(first) : "(mixed)"))
         {
             for (int t = 0; t < (int)ValueType::Count; t++)
-                if (ImGui::Selectable(ValueTypeName((ValueType)t), same && first == (ValueType)t))
+                if (IsTypeListed((ValueType)t) && ImGui::Selectable(ValueTypeName((ValueType)t), same && first == (ValueType)t))
                 {
                     for (CtEntry* e : vals) e->type = (ValueType)t, e->frozenBytes.clear();
                     m_table.dirty = true;
@@ -1768,7 +1783,7 @@ void App::TableEditor(CtEntry& e)
         if (ImGui::BeginCombo("##type", ValueTypeName(e.type)))
         {
             for (int i = 0; i < (int)ValueType::Count; i++)
-                if (ImGui::Selectable(ValueTypeName((ValueType)i), (int)e.type == i))
+                if (IsTypeListed((ValueType)i) && ImGui::Selectable(ValueTypeName((ValueType)i), (int)e.type == i))
                 {
                     e.type = (ValueType)i;
                     e.active = false;
@@ -1784,6 +1799,10 @@ void App::TableEditor(CtEntry& e)
             ImGui::SetNextItemWidth(Px(110));
             if (ImGui::InputInt("Length", &e.length)) { e.length = std::clamp(e.length, 1, 4096); m_table.dirty = true; }
         }
+        if (!IsNumeric(e.type)) return;
+        // Named values: the table shows "Hard" for 2 and lists the names when the value is clicked.
+        label("Names");
+        if (NamedValuesEditor(e.type, e.options)) m_table.dirty = true;
         return;
     }
     if (e.kind == CtKind::Group) return;
@@ -2339,13 +2358,24 @@ void App::DrawTable()
         if (!e) ImGui::CloseCurrentPopup();
         else
         {
-            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            // Named values first: one click writes the value.
+            const bool named = !e->options.empty() && IsNumeric(e->type);
+            const ParsedValue current = named ? ParseValue(e->type, m_tableEditBuf, e->hex) : ParsedValue{};
+            std::optional<ParsedValue> pick;
+            if (named)
+            {
+                ParsedValue v;
+                if (NamedValuesPicker(e->type, e->options, current, v)) pick = v;
+                ImGui::Separator();
+                ImGui::TextDisabled("Or type a value");
+            }
+            if (ImGui::IsWindowAppearing() && !named) ImGui::SetKeyboardFocusHere();
             ImGui::SetNextItemWidth(Px(220));
             bool enter = ImGui::InputText("##v", m_tableEditBuf, sizeof(m_tableEditBuf), ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::SameLine();
-            if (ImGui::Button("Set") || enter)
+            if (ImGui::Button("Set") || enter || pick)
             {
-                ParsedValue v = ParseValue(e->type, m_tableEditBuf, e->hex);
+                ParsedValue v = pick ? *pick : ParseValue(e->type, m_tableEditBuf, e->hex);
                 uint64_t a = 0;
                 if (v.ok && (e->type == ValueType::String || e->type == ValueType::WString))
                 {
@@ -2389,4 +2419,84 @@ void App::DrawQuitPrompt()
     default: break;
     }
     ImGui::EndPopup();
+}
+
+// ----------------------------------------------------------------------------------- named values
+
+bool NamedValuesEditor(ValueType t, std::vector<NamedValue>& names)
+{
+    bool changed = false;
+    if (names.empty())
+    {
+        if (ImGui::SmallButton(ICON_ADD " Name a value"))
+        {
+            names.push_back({ "0", "Off" });
+            names.push_back({ "1", "On" });
+            changed = true;
+        }
+        ImGui::SetItemTooltip("Give values names (0 = Off, 1 = On, ...): the list shows the name\n"
+                              "and clicking the value lists the names to pick from");
+        return changed;
+    }
+    int remove = -1;
+    ImGui::BeginGroup();
+    for (int i = 0; i < (int)names.size(); i++)
+    {
+        NamedValue& n = names[i];
+        ImGui::PushID(i);
+        ImGui::SetNextItemWidth(Px(90));
+        changed |= ImGui::InputTextWithHint("##v", "value", &n.value, ImGuiInputTextFlags_CharsNoBlank);
+        if (!n.value.empty() && !ParseNamedValue(t, n.value).ok)
+        {
+            ImGui::SameLine(0, 2);
+            ImGui::TextColored(kColErr, ICON_WARNING);
+            ImGui::SetItemTooltip("Not a valid %s (decimal, or 0x for hex)", ValueTypeName(t));
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(Px(200));
+        changed |= ImGui::InputTextWithHint("##n", "name", &n.name);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_DELETE)) remove = i;
+        ImGui::SetItemTooltip("Remove this name");
+        ImGui::PopID();
+    }
+    if (ImGui::SmallButton(ICON_ADD " Add"))
+    {
+        // The number after the last one, as a guess.
+        std::string next = "0";
+        char* end = nullptr;
+        const std::string& last = names.back().value;
+        const long long v = strtoll(last.c_str(), &end, 0);
+        if (end && *end == 0 && end != last.c_str()) next = std::to_string(v + 1);
+        names.push_back({ next, "" });
+        changed = true;
+    }
+    ImGui::EndGroup();
+    if (remove >= 0)
+    {
+        names.erase(names.begin() + remove);
+        changed = true;
+    }
+    return changed;
+}
+
+bool NamedValuesPicker(ValueType t, const std::vector<NamedValue>& names, const ParsedValue& current, ParsedValue& out)
+{
+    bool picked = false;
+    for (size_t i = 0; i < names.size(); i++)
+    {
+        const NamedValue& n = names[i];
+        const ParsedValue v = ParseNamedValue(t, n.value);
+        const bool sel = v.ok && current.ok && v.bytes == current.bytes;
+        ImGui::PushID((int)i);
+        if (ImGui::Selectable(n.name.empty() ? n.value.c_str() : n.name.c_str(), sel, 0, ImVec2(Px(220), 0)) && v.ok)
+        {
+            out = v;
+            picked = true;
+        }
+        ImGui::SameLine(Px(230));
+        ImGui::TextDisabled("%s", n.value.c_str());
+        ImGui::PopID();
+    }
+    return picked;
 }

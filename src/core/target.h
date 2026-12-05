@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "core/symbols.h"
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -11,6 +12,8 @@ struct ProcessInfo
     DWORD parentPid = 0;
     DWORD threads = 0;
     std::string name;
+    std::string title; // its main window's title, "" if it has no visible window
+    std::string path;  // full exe path, "" if it can't be opened
     bool is64 = true;
     bool accessible = true;
 };
@@ -93,6 +96,9 @@ public:
     bool Resume();
     bool IsSuspended() const { return m_suspended; }
 
+    // Debug symbols (off until started): names in the disassembly, module!Function in addresses.
+    SymbolTable& Symbols() const { return m_symbols; }
+
     uint64_t MaxAddress() const { return m_is64 ? 0x00007FFFFFFFFFFFull : 0xFFFFFFFFull; }
 
 private:
@@ -104,6 +110,8 @@ private:
 
     mutable std::mutex m_modMutex;
     std::vector<ModuleInfo> m_modules; // sorted by base
+
+    mutable SymbolTable m_symbols;
 
     mutable std::mutex m_stackMutex;
     mutable std::vector<uint64_t> m_stackTops;

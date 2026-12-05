@@ -18,6 +18,8 @@ public:
     void FocusEdit(uint64_t address, uint64_t selectLen); // byte-edit mode, cursor + region highlighted
     void FocusDisasm(uint64_t address);                   // instruction view at address (for assembling)
     uint64_t Cursor() const { return m_cursor; }
+    bool Focused() const { return m_focused; } // this frame (it or a child window has the keyboard)
+    bool InstructionView() const { return m_disasm; }
     // Instruction view: the instructions picked with click + shift-click. home is the first one clicked,
     // first / last the lowest and highest picked instruction starts. False when only one is picked.
     bool CodeRange(uint64_t& home, uint64_t& first, uint64_t& last) const
@@ -34,6 +36,16 @@ public:
     int* WheelLinesSetting() { return &m_wheelLines; }     // rows / instructions per wheel notch
     int* ChangeFadeSetting() { return &m_changeFadeMs; }   // how long a changed byte stays lit
 
+    // Bookmarks: an address expression (module+offset where it can be, so it survives a restart)
+    // and a name. Saved with the settings.
+    struct Bookmark
+    {
+        std::string expr;
+        std::string name;
+    };
+    std::vector<Bookmark>* BookmarksSetting() { return &m_bookmarks; }
+    void ToggleBookmark(Process& proc, uint64_t address);
+
     // Callback the host app installs so "Add to address list" works from here.
     std::function<void(uint64_t, ValueType)> onAddToList;
     std::function<void(const std::string&)> onLog;
@@ -45,12 +57,26 @@ public:
     // failure, a short status on success). Set by the host; when unset, growth overwrites in place.
     std::function<bool(uint64_t, const std::vector<uint8_t>&, std::string&)> onAssembleHook;
     ImFont* monoFont = nullptr;
+    // Code breakpoints (set by the host): which instructions have one, toggling one (F2 / right-click),
+    // the original bytes under them (the int3s stay out of the disassembly) and where the stopped
+    // thread is (0 = running), drawn as an arrow.
+    std::function<bool(uint64_t)> isBreakpoint;
+    std::function<void(uint64_t)> onToggleBreakpoint;
+    std::function<void(uint64_t, uint8_t*, size_t)> fixCode;
+    uint64_t debugIp = 0;
+    bool debugging = false; // breakpoints are set: rows get a gutter for the markers
 
 private:
     void DrawToolbar(Process& proc);
+    void DrawFindBar(Process& proc);
+    void StartFind(Process& proc, bool forward);
+    void StepFind(Process& proc); // a slice of the running search, every frame until it ends
+    void DrawBookmarksMenu(Process& proc);
+    bool IsBookmarked(Process& proc, uint64_t address, int* index = nullptr);
     void DrawBytes(Process& proc);
     void DrawDisasm(Process& proc);
     uint64_t PrevInstr(Process& proc, uint64_t addr);
+    size_t ReadCode(Process& proc, uint64_t address, uint8_t* buf, size_t n); // proc.Read without breakpoint int3s
     void DrawInspector(Process& proc);
     void DrawContextMenu(Process& proc);
     void HandleKeyboard(Process& proc, int visibleRows);
@@ -89,6 +115,7 @@ private:
     bool m_asciiFocus = false;
     bool m_dragging = false;
     bool m_focusAddress = false;
+    bool m_focused = false;
 
     std::vector<uint64_t> m_back, m_fwd;
     char m_addrInput[256] = "";
@@ -102,4 +129,21 @@ private:
 
     int m_inspectorEditRow = -1;
     char m_inspectorBuf[16][128] = {};
+
+    // Find (Ctrl+F): bytes, text or a value, forward or back from the cursor, wrapping once.
+    bool m_findOpen = false;
+    bool m_findFocus = false;
+    int m_findType = 0; // index into the find bar's type list
+    char m_findText[256] = "";
+    bool m_findBusy = false;
+    bool m_findForward = true;
+    bool m_findWrapped = false;
+    uint64_t m_findPos = 0;   // forward: next start to try; back: the end below which to look
+    uint64_t m_findStart = 0; // where this search began (it stops there after wrapping)
+    std::vector<uint8_t> m_findBytes, m_findMask;
+    std::string m_findStatus;
+
+    std::vector<Bookmark> m_bookmarks;
+    std::vector<uint64_t> m_bookmarkAddr; // resolved this frame (0 = doesn't resolve)
+    char m_fillText[64] = "";
 };

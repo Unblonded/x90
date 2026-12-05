@@ -27,7 +27,7 @@ const ImU32 kColChanged = IM_COL32(232, 160, 150, 255);
 const ImU32 kColSel = IM_COL32(255, 255, 255, 42);
 const ImU32 kColCursor = IM_COL32(240, 240, 240, 255);
 const ImU32 kColRowAlt = IM_COL32(255, 255, 255, 8);
-
+const ImU32 kColBookmark = IM_COL32(236, 200, 120, 255);
 ImU32 LerpCol(ImU32 a, ImU32 b, float t)
 {
     ImVec4 x = ImGui::ColorConvertU32ToFloat4(a), y = ImGui::ColorConvertU32ToFloat4(b);
@@ -101,7 +101,26 @@ void HexView::Draw(const char* title, bool* open, Process& proc)
         return;
     }
 
+    // Bookmarks, resolved once a frame (their expressions follow the module after a restart).
+    m_bookmarkAddr.assign(m_bookmarks.size(), 0);
+    for (size_t i = 0; i < m_bookmarks.size(); i++)
+    {
+        uint64_t a = 0;
+        if (EvaluateAddress(proc, m_bookmarks[i].expr, a)) m_bookmarkAddr[i] = a;
+    }
+    // Panel-wide keys: Ctrl+F find, F3 / Shift+F3 next / previous, Ctrl+B bookmark the cursor.
+    m_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    if (m_focused)
+    {
+        const ImGuiIO& io = ImGui::GetIO();
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) m_findOpen = m_findFocus = true;
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B, false) && !io.WantTextInput) ToggleBookmark(proc, m_cursor);
+        if (ImGui::IsKeyPressed(ImGuiKey_F3, false) && m_findText[0]) StartFind(proc, !io.KeyShift);
+    }
+
     DrawToolbar(proc);
+    if (m_findOpen) DrawFindBar(proc);
+    if (m_findBusy) StepFind(proc);
     ImGui::Separator();
 
     float inspectorW = Px(290);
@@ -191,6 +210,13 @@ void HexView::DrawToolbar(Process& proc)
         if (on) ImGui::PopStyleColor();
         ImGui::SetItemTooltip(on ? "Disassembly (on): click to show bytes" : "Disassembly: show the bytes decoded as instructions");
     }
+    ImGui::SameLine(0, 2);
+    if (ImGui::Button(ICON_SEARCH "##find")) m_findOpen = m_findFocus = !m_findOpen;
+    ImGui::SetItemTooltip("Find bytes, text or a value (Ctrl+F, then F3 / Shift+F3)");
+    ImGui::SameLine(0, 2);
+    if (ImGui::Button(ICON_BOOKMARK "##bookmarks")) ImGui::OpenPopup("##bookmarks");
+    ImGui::SetItemTooltip("Bookmarks (Ctrl+B marks the cursor)");
+    DrawBookmarksMenu(proc);
 
     // Where the cursor is, short (module or region type, and protection), with the details on hover.
     // An address error takes the spot instead, so the bar never runs off the panel.
@@ -461,7 +487,10 @@ void HexView::DrawBytes(Process& proc)
         uint64_t rowAddr = m_top + (uint64_t)r * bpr;
         if (r & 1) dl->AddRectFilled(ImVec2(origin.x, y), ImVec2(origin.x + avail.x, y + lh), kColRowAlt);
         snprintf(buf, sizeof(buf), "%0*llX", digits, (unsigned long long)rowAddr);
-        dl->AddText(ImVec2(addrX, y), kColAddr, buf);
+        bool marked = false; // a bookmark in this row: a bar in the margin and a brighter address
+        for (uint64_t b : m_bookmarkAddr) marked |= b && b >= rowAddr && b < rowAddr + bpr;
+        if (marked) dl->AddRectFilled(ImVec2(origin.x, y + 2), ImVec2(origin.x + 3, y + lh - 2), kColBookmark, 1.5f);
+        dl->AddText(ImVec2(addrX, y), marked ? kColBookmark : kColAddr, buf);
 
         for (int i = 0; i < bpr; i++)
         {
@@ -524,7 +553,7 @@ uint64_t HexView::PrevInstr(Process& proc, uint64_t addr)
         if (addr < (uint64_t)back) break;
         uint64_t s = addr - back;
         uint8_t buf[16];
-        if (proc.Read(s, buf, sizeof(buf)) == 0) continue;
+        if (ReadCode(proc, s, buf, sizeof(buf)) == 0) continue;
         ZydisDecodedInstruction ins;
         if (ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, buf, sizeof(buf), &ins)) &&
             s + ins.length == addr)
@@ -562,7 +591,7 @@ void HexView::DrawDisasm(Process& proc)
     };
     auto decodeAt = [&](uint64_t at) {
         uint8_t b[16];
-        size_t g = proc.Read(at, b, sizeof(b));
+        size_t g = ReadCode(proc, at, b, sizeof(b));
         return decodeBytes(b, g, at);
     };
     const Decoded cur = decodeAt(m_cursor);
@@ -572,6 +601,15 @@ void HexView::DrawDisasm(Process& proc)
     ImGui::TextDisabled("asm @");
     ImGui::SameLine(0, 4);
     ImGui::TextUnformatted(proc.Symbolize(m_cursor).c_str());
+    {
+        std::string fn;
+        uint64_t disp = 0;
+        if (proc.Symbols().NameAt(m_cursor, fn, &disp))
+        {
+            ImGui::SameLine(0, 4);
+            ImGui::TextColored(Syntax::kModule, disp ? "(%s+%llX)" : "(%s)", fn.c_str(), (unsigned long long)disp);
+        }
+    }
     ImGui::SameLine(0, Px(14));
     if (monoFont) ImGui::PushFont(monoFont);
     if (cur.ok) Syntax::Instruction(cur.text.c_str());
@@ -855,13 +893,15 @@ void HexView::DrawDisasm(Process& proc)
             const uint64_t p = PrevInstr(proc, m_top);
             uint8_t b[16];
             ZydisDecodedInstruction ins;
-            if (p >= m_top || !proc.Read(p, b, sizeof(b)) ||
+            if (p >= m_top || !ReadCode(proc, p, b, sizeof(b)) ||
                 !ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, b, sizeof(b), &ins)) || p + ins.length != m_top)
                 break;
             m_top = p;
         }
     }
 
+    // The breakpoint gutter shows while x90 is debugging the game (breakpoints set or stopped).
+    const bool gutterOn = isBreakpoint && debugging;
     uint64_t a = m_top;
     size_t firstLen = 1;
     uint64_t lastAddr = m_top;
@@ -871,7 +911,7 @@ void HexView::DrawDisasm(Process& proc)
     for (int r = 0; r < rows; r++)
     {
         uint8_t buf[16];
-        size_t got = proc.Read(a, buf, sizeof(buf));
+        size_t got = ReadCode(proc, a, buf, sizeof(buf));
         ZydisDecodedInstruction ins;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         bool ok = got > 0 && ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, buf, got, &ins, ops));
@@ -900,19 +940,62 @@ void HexView::DrawDisasm(Process& proc)
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImVec2 p = ImGui::GetItemRectMin();
-            dl->AddText(p, kColAddr, head);
+            bool marked = false;
+            for (uint64_t b : m_bookmarkAddr) marked |= b && b >= a && b < a + (uint64_t)len;
+            const ImVec2 rmax = ImGui::GetItemRectMax();
+            // A gutter before the address (only while debugging): breakpoint dot, current-instruction arrow.
+            const float gutter = gutterOn ? ImGui::GetFontSize() : 0.f;
+            const float cy = (p.y + rmax.y) * 0.5f, cx = p.x + gutter * 0.5f, rad = ImGui::GetFontSize() * 0.28f;
+            if (debugIp && debugIp == a) // where the stopped thread is
+                dl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(rmax.x, rmax.y), IM_COL32(230, 190, 60, 50));
+            if (gutterOn && isBreakpoint(a)) dl->AddCircleFilled(ImVec2(cx, cy), rad, IM_COL32(225, 70, 70, 255));
+            if (debugIp && debugIp == a)
+                dl->AddTriangleFilled(ImVec2(cx - rad, cy - rad), ImVec2(cx - rad, cy + rad), ImVec2(cx + rad, cy), IM_COL32(245, 205, 80, 255));
+            if (marked)
+                dl->AddRectFilled(ImVec2(p.x - 6, p.y + 1), ImVec2(p.x - 3, ImGui::GetItemRectMax().y - 1), kColBookmark, 1.5f);
+            p.x += gutter;
+            dl->AddText(p, marked ? kColBookmark : kColAddr, head);
             p.x += ImGui::CalcTextSize(head).x;
             dl->AddText(p, IM_COL32(150, 150, 154, 255), hexText.c_str());
             p.x += ImGui::CalcTextSize((hexText + "  ").c_str()).x;
             if (ok) Syntax::DrawInstruction(dl, p, text);
             else dl->AddText(p, kColZero, "??");
+            // Debug symbols: where a function starts, and what a call / jump / rip-relative operand names.
+            if (ok)
+            {
+                std::string note, nm;
+                uint64_t disp = 0;
+                if (proc.Symbols().NameAt(a, nm, &disp) && disp == 0) note = nm;
+                for (int k = 0; k < ins.operand_count_visible; k++)
+                {
+                    const ZydisDecodedOperand& op = ops[k];
+                    const bool rel = (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative) ||
+                                     (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP);
+                    uint64_t target = 0;
+                    if (!rel || !ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins, &op, a, &target))) continue;
+                    if (!proc.Symbols().NameAt(target, nm, &disp)) continue;
+                    if (!note.empty()) note += "   ";
+                    note += "-> " + nm;
+                    if (disp) note += "+" + ToHex(disp);
+                }
+                if (!note.empty())
+                {
+                    p.x += ImGui::CalcTextSize(text).x + ImGui::CalcTextSize("   ").x;
+                    dl->AddText(p, IM_COL32(120, 170, 130, 255), ("; " + note).c_str());
+                }
+            }
         }
         if (ImGui::BeginPopupContextItem("##dctx"))
         {
             if (a < SelMin() || a > SelMax()) m_cursor = m_selAnchor = a; // inside a picked range: keep it
             if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(ToHex(a).c_str());
             if (ImGui::MenuItem("Copy as module+offset")) ImGui::SetClipboardText(proc.Symbolize(a).c_str());
+            if (ImGui::MenuItem(IsBookmarked(proc, a) ? ICON_BOOKMARK "  Remove bookmark" : ICON_BOOKMARK "  Bookmark", "Ctrl+B"))
+                ToggleBookmark(proc, a);
             ImGui::Separator();
+            if (onToggleBreakpoint &&
+                ImGui::MenuItem(isBreakpoint && isBreakpoint(a) ? ICON_STOP "  Remove breakpoint" : ICON_STOP "  Breakpoint", "F2", false, ok))
+                onToggleBreakpoint(a);
             if (drawCodeMenu) drawCodeMenu(a, ok ? text : nullptr);
             if (onFindAccess)
             {
@@ -951,7 +1034,7 @@ void HexView::DrawDisasm(Process& proc)
             for (int i = 0; i < steps; i++)
             {
                 uint8_t b[16];
-                const size_t got = proc.Read(m_top, b, sizeof(b));
+                const size_t got = ReadCode(proc, m_top, b, sizeof(b));
                 ZydisDecodedInstruction ins;
                 // Unreadable memory still scrolls (a byte at a time, like the rows draw it).
                 int len = got > 0 && ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, b, got, &ins)) ? ins.length : 1;
@@ -967,7 +1050,7 @@ void HexView::DrawDisasm(Process& proc)
         if (arrows && ImGui::IsKeyPressed(ImGuiKey_DownArrow))
         {
             uint8_t buf[16];
-            if (proc.Read(m_cursor, buf, sizeof(buf)))
+            if (ReadCode(proc, m_cursor, buf, sizeof(buf)))
             {
                 ZydisDecodedInstruction ins;
                 int len = ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, buf, sizeof(buf), &ins)) ? ins.length : 1;
@@ -984,10 +1067,18 @@ void HexView::DrawDisasm(Process& proc)
         if (arrows && !io.KeyShift && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)))
             m_selAnchor = m_cursor;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G)) m_focusAddress = true;
+        if (arrows && onToggleBreakpoint && ImGui::IsKeyPressed(ImGuiKey_F2, false)) onToggleBreakpoint(m_cursor);
     }
 
     if (monoFont) ImGui::PopFont();
     (void)firstLen;
+}
+
+size_t HexView::ReadCode(Process& proc, uint64_t address, uint8_t* buf, size_t n)
+{
+    const size_t got = proc.Read(address, buf, n);
+    if (got && fixCode) fixCode(address, buf, got);
+    return got;
 }
 
 void HexView::DrawContextMenu(Process& proc)
@@ -1029,7 +1120,7 @@ void HexView::DrawContextMenu(Process& proc)
     if (ImGui::BeginMenu("Add to address list as", (bool)onAddToList))
     {
         for (int t = 0; t < (int)ValueType::Count; t++)
-            if (ImGui::MenuItem(ValueTypeName((ValueType)t))) onAddToList(a, (ValueType)t);
+            if (IsTypeListed((ValueType)t) && ImGui::MenuItem(ValueTypeName((ValueType)t))) onAddToList(a, (ValueType)t);
         ImGui::EndMenu();
     }
     if (drawToolsMenu) drawToolsMenu(a, (int)std::min<size_t>(n, 8));
@@ -1044,8 +1135,29 @@ void HexView::DrawContextMenu(Process& proc)
         if (ImGui::MenuItem("90 (NOP)")) fill(0x90);
         if (ImGui::MenuItem("CC (INT3)")) fill(0xCC);
         if (ImGui::MenuItem("FF")) fill(0xFF);
+        ImGui::Separator();
+        // Any byte pattern, repeated over the selection (DE AD BE EF -> DEADBEEFDEADBEEF...).
+        ImGui::SetNextItemWidth(Px(150));
+        const bool go = ImGui::InputTextWithHint("##fillpat", "pattern, e.g. DE AD", m_fillText, sizeof(m_fillText),
+                                                 ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if (ImGui::Button("Fill") || go)
+        {
+            ParsedValue pv = ParseValue(ValueType::ByteArray, m_fillText, true);
+            if (pv.ok && !pv.bytes.empty())
+            {
+                std::vector<uint8_t> buf(n);
+                for (size_t i = 0; i < n; i++) buf[i] = pv.bytes[i % pv.bytes.size()];
+                if (!proc.Write(a, buf.data(), n) && onLog) onLog("Fill failed at " + ToHex(a));
+                ImGui::CloseCurrentPopup();
+            }
+            else if (onLog) onLog("Fill: that isn't a byte pattern");
+        }
         ImGui::EndMenu();
     }
+    if (ImGui::MenuItem(IsBookmarked(proc, m_cursor) ? ICON_BOOKMARK "  Remove bookmark" : ICON_BOOKMARK "  Bookmark", "Ctrl+B"))
+        ToggleBookmark(proc, m_cursor);
+    if (ImGui::MenuItem(ICON_SEARCH "  Find...", "Ctrl+F")) m_findOpen = m_findFocus = true;
     if (ImGui::MenuItem("Paste hex bytes"))
     {
         const char* clip = ImGui::GetClipboardText();
@@ -1190,4 +1302,262 @@ void HexView::DrawInspector(Process& proc)
     ImGui::TextDisabled("Keys: arrows / PgUp / PgDn move, Shift selects,\n"
                         "0-9 A-F edit hex, Tab toggles ASCII editing,\n"
                         "Ctrl+G goto, Ctrl+C copy, Alt+Left/Right history.");
+}
+
+// ---------------------------------------------------------------------------------------- find
+
+namespace
+{
+struct FindType
+{
+    const char* name;
+    ValueType type;
+    const char* hint;
+};
+const FindType kFindTypes[] = {
+    { "Bytes", ValueType::ByteArray, "48 8B 05 ?? ?? ?? ??" },
+    { "Text", ValueType::String, "text to find" },
+    { "UTF-16 text", ValueType::WString, "text to find (UTF-16)" },
+    { "4-byte int", ValueType::Int32, "decimal, or 0x for hex" },
+    { "8-byte int", ValueType::Int64, "decimal, or 0x for hex" },
+    { "Float", ValueType::Float, "e.g. 100 or 1.5" },
+    { "Double", ValueType::Double, "e.g. 100 or 1.5" },
+};
+constexpr int kFindTypeCount = (int)(sizeof(kFindTypes) / sizeof(kFindTypes[0]));
+} // namespace
+
+void HexView::DrawFindBar(Process& proc)
+{
+    ImGui::SetNextItemWidth(Px(110));
+    if (ImGui::Combo("##findtype", &m_findType, [](void*, int i) { return kFindTypes[i].name; }, nullptr, kFindTypeCount))
+        m_findStatus.clear();
+    ImGui::SameLine();
+    if (m_findFocus)
+    {
+        ImGui::SetKeyboardFocusHere();
+        m_findFocus = false;
+    }
+    ImGui::SetNextItemWidth(Px(260));
+    const bool enter = ImGui::InputTextWithHint("##findtext", kFindTypes[m_findType].hint, m_findText, sizeof(m_findText),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    if (enter)
+    {
+        StartFind(proc, !ImGui::GetIO().KeyShift);
+        m_findFocus = true; // Enter again finds the next one
+    }
+    if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape)) m_findOpen = false;
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!m_findText[0]);
+    if (ImGui::ArrowButton("##findprev", ImGuiDir_Up)) StartFind(proc, false);
+    ImGui::SetItemTooltip("Previous (Shift+F3, Shift+Enter)");
+    ImGui::SameLine(0, 2);
+    if (ImGui::ArrowButton("##findnext", ImGuiDir_Down)) StartFind(proc, true);
+    ImGui::SetItemTooltip("Next (F3, Enter)");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (m_findBusy)
+    {
+        ImGui::TextDisabled("Searching %llX...", (unsigned long long)m_findPos);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Stop"))
+        {
+            m_findBusy = false;
+            m_findStatus = "Stopped";
+        }
+    }
+    else if (!m_findStatus.empty()) ImGui::TextDisabled("%s", m_findStatus.c_str());
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::GetFrameHeight());
+    if (ImGui::Button("x##findclose", ImVec2(ImGui::GetFrameHeight(), 0)))
+    {
+        m_findOpen = false;
+        m_findBusy = false;
+    }
+    ImGui::SetItemTooltip("Close (Esc)");
+}
+
+void HexView::StartFind(Process& proc, bool forward)
+{
+    const FindType& ft = kFindTypes[m_findType];
+    const bool hex = ft.type == ValueType::ByteArray || (strncmp(m_findText, "0x", 2) == 0 && !IsFloat(ft.type));
+    ParsedValue pv = ParseValue(ft.type, hex && ft.type != ValueType::ByteArray ? m_findText + 2 : m_findText, hex);
+    if (!pv.ok || pv.bytes.empty())
+    {
+        m_findStatus = std::string("That isn't a valid ") + (ft.type == ValueType::ByteArray ? "byte pattern" : ft.name);
+        m_findBusy = false;
+        return;
+    }
+    m_findBytes = pv.bytes;
+    m_findMask = pv.mask.size() == pv.bytes.size() ? pv.mask : std::vector<uint8_t>(pv.bytes.size(), 1);
+    m_findForward = forward;
+    m_findWrapped = false;
+    // From just past the cursor (forward), or just before it (back), so repeats step through matches.
+    m_findStart = m_findPos = forward ? m_cursor + 1 : m_cursor;
+    m_findBusy = true;
+    m_findStatus.clear();
+    StepFind(proc);
+}
+
+void HexView::StepFind(Process& proc)
+{
+    const uint64_t top = proc.Is64() ? 0x7FFFFFFFFFFFull : 0xFFFFFFFFull; // the end of user space
+    const size_t plen = m_findBytes.size();
+    const uint64_t chunk = 1 << 20;
+    auto matchAt = [&](const uint8_t* p) {
+        for (size_t k = 0; k < plen; k++)
+            if (m_findMask[k] && p[k] != m_findBytes[k]) return false;
+        return true;
+    };
+    auto found = [&](uint64_t a) {
+        m_findBusy = false;
+        GoTo(a);
+        m_cursor = a;
+        m_selAnchor = a + plen - 1; // the match, selected
+        m_findStatus = m_findWrapped ? "Found (wrapped around)" : "Found";
+    };
+    auto readable = [](const RegionInfo& r) {
+        return r.state == MEM_COMMIT && IsReadable(r.protect) && !(r.protect & PAGE_GUARD);
+    };
+    std::vector<uint8_t> buf;
+    std::vector<uint8_t> valid;
+    const double until = ImGui::GetTime() + 0.025; // a slice per frame keeps the UI responsive
+    bool exhausted = false;
+    while (m_findBusy && ImGui::GetTime() < until)
+    {
+        if (m_findForward)
+        {
+            if (m_findWrapped && m_findPos >= m_findStart) { exhausted = true; break; } // came all the way round
+            if (m_findPos >= top)
+            {
+                if (m_findWrapped) { exhausted = true; break; }
+                m_findWrapped = true;
+                m_findPos = 0;
+                continue;
+            }
+            RegionInfo r;
+            if (!proc.QueryRegion(m_findPos, r) || r.size == 0)
+            {
+                m_findPos = top;
+                continue;
+            }
+            const uint64_t regionEnd = r.base + r.size;
+            if (!readable(r))
+            {
+                m_findPos = regionEnd;
+                continue;
+            }
+            uint64_t chunkEnd = std::min(regionEnd, m_findPos + chunk);
+            if (m_findWrapped) chunkEnd = std::min(chunkEnd, m_findStart);
+            const uint64_t readEnd = std::min(regionEnd, chunkEnd + plen - 1);
+            buf.resize((size_t)(readEnd - m_findPos));
+            proc.Read(m_findPos, buf.data(), buf.size(), &valid);
+            for (size_t i = 0; i + plen <= buf.size() && m_findPos + i < chunkEnd; i++)
+                if (valid[i] && matchAt(&buf[i]))
+                    return found(m_findPos + i);
+            m_findPos = chunkEnd;
+        }
+        else
+        {
+            if (m_findWrapped && m_findPos <= m_findStart) { exhausted = true; break; }
+            if (m_findPos == 0)
+            {
+                if (m_findWrapped) { exhausted = true; break; }
+                m_findWrapped = true;
+                m_findPos = top;
+                continue;
+            }
+            RegionInfo r;
+            if (!proc.QueryRegion(m_findPos - 1, r) || r.size == 0)
+            {
+                m_findPos = 0;
+                continue;
+            }
+            if (!readable(r))
+            {
+                m_findPos = r.base;
+                continue;
+            }
+            uint64_t chunkStart = m_findPos - std::min<uint64_t>(chunk, m_findPos - r.base);
+            if (m_findWrapped) chunkStart = std::max(chunkStart, m_findStart);
+            const uint64_t readEnd = std::min(r.base + r.size, m_findPos + plen - 1);
+            buf.resize((size_t)(readEnd - chunkStart));
+            proc.Read(chunkStart, buf.data(), buf.size(), &valid);
+            for (uint64_t a = m_findPos; a-- > chunkStart;)
+            {
+                const size_t i = (size_t)(a - chunkStart);
+                if (i + plen <= buf.size() && valid[i] && matchAt(&buf[i])) return found(a);
+            }
+            m_findPos = chunkStart;
+        }
+    }
+    if (exhausted)
+    {
+        m_findBusy = false;
+        m_findStatus = "Not found";
+    }
+}
+
+// ----------------------------------------------------------------------------------- bookmarks
+
+bool HexView::IsBookmarked(Process&, uint64_t address, int* index)
+{
+    for (size_t i = 0; i < m_bookmarkAddr.size(); i++)
+        if (m_bookmarkAddr[i] && m_bookmarkAddr[i] == address)
+        {
+            if (index) *index = (int)i;
+            return true;
+        }
+    return false;
+}
+
+void HexView::ToggleBookmark(Process& proc, uint64_t address)
+{
+    int i = -1;
+    if (IsBookmarked(proc, address, &i))
+    {
+        m_bookmarks.erase(m_bookmarks.begin() + i);
+        m_bookmarkAddr.erase(m_bookmarkAddr.begin() + i);
+        return;
+    }
+    const std::string expr = proc.Symbolize(address); // module+offset when it's in a module
+    m_bookmarks.push_back({ expr, expr });
+    m_bookmarkAddr.push_back(address);
+}
+
+void HexView::DrawBookmarksMenu(Process& proc)
+{
+    if (!ImGui::BeginPopup("##bookmarks")) return;
+    if (ImGui::MenuItem(IsBookmarked(proc, m_cursor) ? "Remove the bookmark here" : "Bookmark the cursor", "Ctrl+B"))
+        ToggleBookmark(proc, m_cursor);
+    if (!m_bookmarks.empty()) ImGui::Separator();
+    else ImGui::TextDisabled("No bookmarks yet");
+    int remove = -1;
+    for (int i = 0; i < (int)m_bookmarks.size(); i++)
+    {
+        ImGui::PushID(i);
+        Bookmark& b = m_bookmarks[i];
+        const uint64_t a = i < (int)m_bookmarkAddr.size() ? m_bookmarkAddr[i] : 0;
+        // The name is editable in place; the address is the button that goes there.
+        char name[128];
+        snprintf(name, sizeof(name), "%s", b.name.c_str());
+        ImGui::SetNextItemWidth(Px(170));
+        if (ImGui::InputText("##name", name, sizeof(name))) b.name = name;
+        ImGui::SameLine();
+        ImGui::BeginDisabled(a == 0);
+        if (ImGui::Button(a ? b.expr.c_str() : (b.expr + " (not here)").c_str()))
+        {
+            GoTo(a);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_DELETE)) remove = i;
+        ImGui::SetItemTooltip("Remove");
+        ImGui::PopID();
+    }
+    if (remove >= 0)
+    {
+        m_bookmarks.erase(m_bookmarks.begin() + remove);
+        if (remove < (int)m_bookmarkAddr.size()) m_bookmarkAddr.erase(m_bookmarkAddr.begin() + remove);
+    }
+    ImGui::EndPopup();
 }

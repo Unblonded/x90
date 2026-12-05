@@ -86,6 +86,9 @@ void App::Init(void* hwnd, ImFont* uiFont, ImFont* monoFont)
     m_hex.onRequestAttach = [this] { m_openPicker = true; };
     m_hex.drawToolsMenu = [this](uint64_t a, int size) { DrawAddressTools(a, ValueType::Int32, size, false); };
     m_hex.drawCodeMenu = [this](uint64_t a, const char* text) { DrawCodeTools(a, text, 0, true); };
+    m_hex.isBreakpoint = [this](uint64_t a) { return m_bp.Attached() && m_bp.HasBreakpoint(a); };
+    m_hex.onToggleBreakpoint = [this](uint64_t a) { ToggleBreakpoint(a); };
+    m_hex.fixCode = [this](uint64_t a, uint8_t* b, size_t n) { if (m_bp.Attached()) m_bp.FixBytes(a, b, n); };
     m_hex.onAssembleHook = [this](uint64_t a, const std::vector<uint8_t>& bytes, std::string& status) -> bool {
         // Inside an existing trampoline's cave? Never hook a cave address. Any instruction in the
         // cave ([head stolen][free][trailing jmp/jump back]) is editable except the jump back, which
@@ -435,8 +438,18 @@ void App::Attach(DWORD pid)
     auto mods = m_proc.Modules();
     if (!mods.empty()) m_hex.GoTo(mods.front().base, false);
     m_regionsRefreshed = -100;
+    StartSymbols();
     TableAutoLoad();
     CppReconnect(); // scripts and the in-game menu an earlier x90 left running in this game
+}
+
+// Debug symbols for the attached game, as Settings > Debugger says (restarted when those change).
+void App::StartSymbols()
+{
+    m_proc.Symbols().Stop();
+    if (!m_proc.IsOpen() || !m_symbolsOn) return;
+    m_proc.Symbols().Start(m_proc.Handle(), DataDir() + L"\\symbols", m_symbolsDownload);
+    m_proc.Symbols().Sync(m_proc.Modules());
 }
 
 void App::Detach()
@@ -453,6 +466,7 @@ void App::Detach()
     }
     m_tracer.Shutdown();
     m_veh.Shutdown();
+    m_bp.Detach();
     m_codeFilter.Stop();
     for (int i = 0; i < (int)m_cppTabs.size(); i++)
         CppWithTab(i, [&] {
@@ -703,6 +717,23 @@ void App::RegisterSettings()
             if (std::find(ids.begin(), ids.end(), line + 11) == ids.end()) ids.push_back(line + 11);
             Glass::SetOnTopPanels(ids);
         }
+        else if (strncmp(line, "Bookmark=", 9) == 0)
+        {
+            // expression|name (an address expression has no '|')
+            const char* bar = strchr(line + 9, '|');
+            if (bar && bar > line + 9) app->m_hex.BookmarksSetting()->push_back({ std::string(line + 9, bar), bar + 1 });
+        }
+        else if (strncmp(line, "CustomType=", 11) == 0)
+        {
+            CustomType ct;
+            if (CustomTypeFromLine(line + 11, ct) && CustomTypeByName(ct.name) == ValueType::Count)
+                for (int i = 0; i < kCustomTypeSlots; i++)
+                    if (!CustomTypeDef(CustomSlot(i)).used)
+                    {
+                        CustomTypeDef(CustomSlot(i)) = ct;
+                        break;
+                    }
+        }
         else if (strncmp(line, "PtrMaxOffset=", 13) == 0)
             snprintf(app->m_ptrMaxOffset, sizeof(app->m_ptrMaxOffset), "%s", line + 13);
         else if (strncmp(line, "PtrEndOffsets=", 14) == 0)
@@ -727,6 +758,7 @@ void App::RegisterSettings()
         if (app->m_opts.alignment != 1 && app->m_opts.alignment != 2 && app->m_opts.alignment != 4 &&
             app->m_opts.alignment != 8)
             app->m_opts.alignment = 4;
+        if (!IsTypeListed(app->m_opts.type)) app->m_opts.type = ValueType::Int32; // a custom type since removed
         app->m_settingsHash = app->SettingsHash(); // what was just loaded is what's saved
     };
     h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out) {
@@ -746,6 +778,11 @@ void App::RegisterSettings()
         out->appendf("CppIncludeDirs=%s\nCppLibDirs=%s\nCppLibs=%s\n", app->m_cppIncludeDirs.c_str(),
                      app->m_cppLibDirs.c_str(), app->m_cppLibs.c_str());
         for (const std::string& id : Glass::OnTopPanels()) out->appendf("OnTopPanel=%s\n", id.c_str());
+        for (const auto& b : *const_cast<App*>(app)->m_hex.BookmarksSetting())
+            out->appendf("Bookmark=%s|%s\n", b.expr.c_str(), b.name.c_str());
+        for (int i = 0; i < kCustomTypeSlots; i++)
+            if (CustomTypeDef(CustomSlot(i)).used)
+                out->appendf("CustomType=%s\n", CustomTypeToLine(CustomTypeDef(CustomSlot(i))).c_str());
         for (const SavedSetting& s : const_cast<App*>(app)->SettingsTable())
             out->appendf("%s=%d\n", s.key, s.b ? (*s.b ? 1 : 0) : *s.i);
         out->append("\n");
@@ -768,6 +805,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         B("Disasm", *m_hex.DisasmSetting()), I("BytesPerRow", *m_hex.BytesPerRowSetting(), 8, 32),
         // Scanner
         I("ScanType", (int&)m_opts.type, 0, (int)ValueType::Count - 1),
+        B("ScanAllTypes", m_opts.allTypes),
         I("ScanCompare", (int&)m_opts.compare, 0, (int)ScanCompare::Count - 1),
         B("ScanHex", m_opts.hexInput), B("ScanCaseSensitive", m_opts.caseSensitive),
         B("FastScan", m_opts.fastScan), I("Alignment", m_opts.alignment, 1, 8),
@@ -775,9 +813,9 @@ std::vector<App::SavedSetting> App::SettingsTable()
         B("IncludeImage", m_opts.includeImage), B("IncludePrivate", m_opts.includePrivate),
         B("IncludeMapped", m_opts.includeMapped),
         // Process picker, regions
-        B("HideInaccessible", m_hideInaccessible), B("RegionsCommittedOnly", m_regionsCommittedOnly),
+        B("HideInaccessible", m_hideInaccessible), B("AttachAppsOnly", m_procAppsOnly),B("RegionsCommittedOnly", m_regionsCommittedOnly),
         // Debugger, pointer scan, AOB scan, signatures
-        I("Debugger", m_debuggerMode, 0, 1),
+        I("Debugger", m_debuggerMode, 0, 1), B("Symbols", m_symbolsOn), B("SymbolsDownload", m_symbolsDownload),
         I("PtrMaxDepth", m_ptrMaxDepth, 1, 16), B("PtrAllowNegative", m_ptrAllowNeg),
         B("PtrEndsWith", m_ptrUseEnds), I("PtrMaxResults", m_ptrMaxResults, 1, 10000000),
         B("PtrThreadStacks", m_ptrThreadStacks), I("PtrStackThreads", m_ptrStackThreads, 1, 64),
@@ -811,6 +849,16 @@ uint64_t App::SettingsHash()
     for (const SavedSetting& s : SettingsTable()) mix(s.b ? (uint64_t)*s.b : (uint64_t)(uint32_t)*s.i);
     mix(m_scanner.KeepUndo());
     mix(m_scanner.UseTempFile());
+    for (const auto& b : *m_hex.BookmarksSetting())
+    {
+        for (char c : b.expr) mix((uint8_t)c);
+        mix('|');
+        for (char c : b.name) mix((uint8_t)c);
+        mix('\n');
+    }
+    for (int i = 0; i < kCustomTypeSlots; i++)
+        if (CustomTypeDef(CustomSlot(i)).used)
+            for (char c : CustomTypeToLine(CustomTypeDef(CustomSlot(i)))) mix((uint8_t)c);
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
     for (const char* c = m_ptrEnds; *c; c++) mix((uint8_t)*c);
     for (char c : m_lastProcName) mix((uint8_t)c);
@@ -870,7 +918,7 @@ void App::DrawSettings()
                                           ICON_CHIP "  Memory View",  ICON_SEARCH "  Scanner",
                                           ICON_PULSE "  Debugger",    ICON_NEEDLE "  Injection",
                                           ICON_LINK "  Pointers & AOB", ICON_CODE "  Scripts",
-                                          ICON_SAVE "  Files" };
+                                          ICON_SAVE "  Files",        ICON_SLIDERS "  Custom types" };
     const int pageCount = (int)IM_ARRAYSIZE(kPages);
 
     // Page list: as wide as its longest entry, within reason.
@@ -1017,6 +1065,27 @@ void App::DrawSettings()
         }
         ImGui::EndDisabled();
         if (!canSwitch) ImGui::TextDisabled("Stop the running traces to switch.");
+
+        ImGui::SeparatorText("Debug symbols");
+        bool restart = ImGui::Checkbox("Load debug symbols", &m_symbolsOn);
+        hint("Function names in the disassembly, and kernel32!CreateFileW style names in any address box.\n"
+             "From each module's PDB (beside it, or where its build left it) and each DLL's exports.");
+        ImGui::BeginDisabled(!m_symbolsOn);
+        restart |= ImGui::Checkbox("Download Windows' symbols from Microsoft", &m_symbolsDownload);
+        hint("Fetches the PDBs of Windows' own DLLs (ntdll, kernel32, user32, d3d11, ...) from Microsoft's public\n"
+             "symbol server (msdl.microsoft.com) the first time each is needed, and keeps them in the folder below.");
+        ImGui::EndDisabled();
+        if (restart) StartSymbols();
+        const std::wstring cache = DataDir() + L"\\symbols";
+        ImGui::TextDisabled("Cache: %s", WideToUtf8(cache.c_str()).c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton(ICON_OPEN "##symdir"))
+        {
+            CreateDirectoryW(cache.c_str(), nullptr);
+            ShellExecuteW(nullptr, L"open", cache.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        hint("Open the folder");
+        if (m_proc.IsOpen()) ImGui::TextDisabled("%s", m_proc.Symbols().Status().c_str());
         break;
     }
 
@@ -1175,6 +1244,102 @@ void App::DrawSettings()
         ImGui::Spacing();
         note("config.ini - layout and these settings\nhotkeys.txt - hotkeys\nstructs.txt - structures\n"
              "hooks.cpp, hooks-2.cpp, ... - the Scripts tabs\ninclude, lib - your headers and libraries for scripts");
+        break;
+    }
+    case 9: // Custom types
+    {
+        ImGui::SeparatorText("Custom value types");
+        note("For numbers a game stores its own way. Each one shows up in every type list (Scanner, address "
+             "list, cheat table) and is saved into the cheat tables that use it.\n"
+             "Shown value = (stored bytes, XOR'd and byte-swapped back) x scale + offset.");
+        ImGui::Spacing();
+        int remove = -1;
+        int defined = 0;
+        for (int i = 0; i < kCustomTypeSlots; i++)
+        {
+            CustomType& c = CustomTypeDef(CustomSlot(i));
+            if (!c.used) continue;
+            defined++;
+            ImGui::PushID(i);
+            ImGui::SetNextItemWidth(Px(150));
+            char name[64];
+            snprintf(name, sizeof(name), "%s", c.name.c_str());
+            if (ImGui::InputTextWithHint("##name", "name", name, sizeof(name)))
+            {
+                // Names must be unique (tables find their types by name) and can't hold '|'.
+                std::string n = name;
+                n.erase(std::remove(n.begin(), n.end(), '|'), n.end());
+                const ValueType other = CustomTypeByName(n);
+                if (!n.empty() && (other == ValueType::Count || other == CustomSlot(i))) c.name = n;
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(Px(90));
+            if (ImGui::BeginCombo("##base", ValueTypeName(c.base)))
+            {
+                for (int t = 0; t <= (int)ValueType::Double; t++)
+                    if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)c.base == t)) c.base = (ValueType)t;
+                ImGui::EndCombo();
+            }
+            hint("How the number is stored once the byte order and XOR are undone");
+            ImGui::SameLine();
+            ImGui::Checkbox("Big-endian", &c.bigEndian);
+            hint("Most significant byte first (consoles, network data, some emulators)");
+            ImGui::SameLine();
+            if (ImGui::SmallButton(ICON_DELETE)) remove = i;
+            ImGui::SetItemTooltip("Remove this type");
+
+            ImGui::Indent(Px(16));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("XOR");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(Px(120));
+            char xorText[24];
+            snprintf(xorText, sizeof(xorText), "%llX", (unsigned long long)c.xorKey);
+            if (ImGui::InputText("##xor", xorText, sizeof(xorText), ImGuiInputTextFlags_CharsHexadecimal))
+            {
+                uint64_t k = 0;
+                c.xorKey = xorText[0] && ParseHexU64(xorText, k) ? k : 0;
+            }
+            hint("Hex key XOR'd over the stored bytes (0 = none). Byte 0 of the key goes over the first byte in memory.");
+            ImGui::SameLine();
+            ImGui::TextDisabled("Scale");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(Px(70));
+            double scale = c.scale;
+            if (ImGui::InputDouble("##scale", &scale, 0, 0, "%.6g") && scale != 0 && std::isfinite(scale)) c.scale = scale;
+            hint("The stored number is multiplied by this: 0.01 shows a stored 1050 as 10.5");
+            ImGui::SameLine();
+            ImGui::TextDisabled("Offset");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(Px(70));
+            double off = c.offset;
+            if (ImGui::InputDouble("##offset", &off, 0, 0, "%.6g") && std::isfinite(off)) c.offset = off;
+            hint("Added after scaling");
+            // An example, so the settings can be checked at a glance.
+            const ParsedValue ex = ParseValue(CustomSlot(i), IsFloat(CustomSlot(i)) ? "10.5" : "100", false);
+            if (ex.ok)
+                ImGui::TextDisabled("%s is stored as %s", IsFloat(CustomSlot(i)) ? "10.5" : "100",
+                                    BytesToHex(ex.bytes.data(), ex.bytes.size()).c_str());
+            ImGui::Unindent(Px(16));
+            ImGui::Spacing();
+            ImGui::PopID();
+        }
+        if (remove >= 0) CustomTypeDef(CustomSlot(remove)) = CustomType{};
+        if (defined < kCustomTypeSlots && ImGui::Button(ICON_ADD "  Add a custom type"))
+            for (int i = 0; i < kCustomTypeSlots; i++)
+            {
+                CustomType& c = CustomTypeDef(CustomSlot(i));
+                if (c.used) continue;
+                c = CustomType{};
+                c.used = true;
+                for (int n = 1;; n++)
+                {
+                    const std::string name = "My type " + std::to_string(n);
+                    if (CustomTypeByName(name) == ValueType::Count) { c.name = name; break; }
+                }
+                break;
+            }
+        if (!defined) note("None yet.");
         break;
     }
     }
@@ -1890,6 +2055,7 @@ void App::Frame()
     if (m_showPtrScan) DrawPointerScan();
     if (m_showAob) DrawAobScan();
     DrawTraceWindows();
+    DrawBreakpoints();
     if (!m_showInjected) DrainInjectResults();
     if (m_showInjected) DrawInjected();
     if (m_showSettings) DrawSettings();
@@ -2034,6 +2200,7 @@ void App::DrawMenuBar()
         tool(m_showOverlay, kWinOverlay);
         DrawInjectMenu();
         ImGui::Separator();
+        tool(m_showBreak, kWinBreak);
         tool(m_showCalc, kWinCalc);
         ImGui::EndMenu();
     }
@@ -2213,6 +2380,53 @@ void App::DrawStatusBar()
 
 // ---------------------------------------------------------------------------
 
+// An exe's icon as a size x size texture (0 if it has none).
+static ImTextureID LoadExeIcon(const std::string& path, int size)
+{
+    HICON big = nullptr, small = nullptr;
+    if (ExtractIconExW(Utf8ToWide(path.c_str()).c_str(), 0, &big, &small, 1) == 0 || (!big && !small)) return 0;
+    HICON icon = size > 20 && big ? big : small ? small : big;
+    BITMAPINFO bi{};
+    bi.bmiHeader = { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB };
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ImTextureID tex = 0;
+    if (bmp && bits)
+    {
+        HGDIOBJ old = SelectObject(dc, bmp);
+        memset(bits, 0, (size_t)size * size * 4);
+        DrawIconEx(dc, 0, 0, icon, size, size, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        // DrawIconEx leaves premultiplied BGRA; ImGui wants straight RGBA. Icons without an alpha
+        // channel (old 24-bit ones) come out with alpha 0 everywhere: those are opaque where drawn.
+        uint8_t* px = (uint8_t*)bits;
+        const size_t n = (size_t)size * size;
+        bool anyAlpha = false;
+        for (size_t i = 0; i < n && !anyAlpha; i++) anyAlpha = px[i * 4 + 3] != 0;
+        std::vector<uint8_t> rgba(n * 4);
+        for (size_t i = 0; i < n; i++)
+        {
+            uint8_t b = px[i * 4], g = px[i * 4 + 1], r = px[i * 4 + 2], a = px[i * 4 + 3];
+            if (!anyAlpha) a = (r | g | b) ? 255 : 0;
+            else if (a && a < 255)
+            {
+                r = (uint8_t)std::min(255, r * 255 / a);
+                g = (uint8_t)std::min(255, g * 255 / a);
+                b = (uint8_t)std::min(255, b * 255 / a);
+            }
+            rgba[i * 4] = r, rgba[i * 4 + 1] = g, rgba[i * 4 + 2] = b, rgba[i * 4 + 3] = a;
+        }
+        tex = MakeTextureRGBA(rgba.data(), size, size);
+        SelectObject(dc, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(dc);
+    if (big) DestroyIcon(big);
+    if (small) DestroyIcon(small);
+    return tex;
+}
+
 void App::DrawProcessPicker()
 {
     if (m_openPicker)
@@ -2226,26 +2440,32 @@ void App::DrawProcessPicker()
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (!ImGui::BeginPopupModal("Attach to Process", nullptr)) return;
 
+    // Applications (processes with a window, like Task Manager's Apps) or every process.
+    if (Glass::SegmentedButton("Applications", m_procAppsOnly)) m_procAppsOnly = true;
+    ImGui::SameLine(0, 0);
+    if (Glass::SegmentedButton("All processes", !m_procAppsOnly)) m_procAppsOnly = false;
+    ImGui::SameLine();
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-    ImGui::SetNextItemWidth(Px(-200));
-    ImGui::InputTextWithHint("##pfilter", "Filter by name or PID", m_procFilter, sizeof(m_procFilter));
+    ImGui::SetNextItemWidth(Px(-90));
+    ImGui::InputTextWithHint("##pfilter", m_procAppsOnly ? "Filter by name, window title or PID" : "Filter by name or PID",
+                             m_procFilter, sizeof(m_procFilter));
     ImGui::SameLine();
-    ImGui::Checkbox("Hide inaccessible", &m_hideInaccessible);
-    ImGui::SameLine();
-    if (ImGui::Button("Refresh")) m_procList = Process::Enumerate();
+    if (ImGui::Button(ICON_REFRESH "  Refresh")) m_procList = Process::Enumerate();
 
     DWORD chosen = 0;
     static DWORD selected = 0;
     float footer = ImGui::GetFrameHeightWithSpacing() + 4;
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
-                         ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable;
-    if (ImGui::BeginTable("##procs", 4, tf, ImVec2(0, -footer)))
+                         ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable;
+    if (ImGui::BeginTable("##procs", 5, tf, ImVec2(0, -footer)))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, Px(70));
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort);
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 1.f);
+        ImGui::TableSetupColumn("Window", ImGuiTableColumnFlags_WidthStretch, 1.3f);
         ImGui::TableSetupColumn("Arch", ImGuiTableColumnFlags_WidthFixed, Px(45));
         ImGui::TableSetupColumn("Threads", ImGuiTableColumnFlags_WidthFixed, Px(60));
+        ImGui::TableSetColumnEnabled(4, !m_procAppsOnly);
         ImGui::TableHeadersRow();
 
         if (ImGuiTableSortSpecs* ss = ImGui::TableGetSortSpecs())
@@ -2259,8 +2479,9 @@ void App::DrawProcessPicker()
                     {
                     case 0: c = a.pid < b.pid ? -1 : a.pid > b.pid; break;
                     case 1: c = _stricmp(a.name.c_str(), b.name.c_str()); break;
-                    case 2: c = (int)a.is64 - (int)b.is64; break;
-                    case 3: c = a.threads < b.threads ? -1 : a.threads > b.threads; break;
+                    case 2: c = _stricmp(a.title.c_str(), b.title.c_str()); break;
+                    case 3: c = (int)a.is64 - (int)b.is64; break;
+                    case 4: c = a.threads < b.threads ? -1 : a.threads > b.threads; break;
                     }
                     return spec.SortDirection == ImGuiSortDirection_Ascending ? c < 0 : c > 0;
                 });
@@ -2268,10 +2489,17 @@ void App::DrawProcessPicker()
             }
         }
 
+        const float iconSize = ImGui::GetTextLineHeight();
+        int iconsLoaded = 0; // a few new icons a frame, so opening the list never stalls
+        // A PID typed in the filter finds that process even without a window (console programs:
+        // their window belongs to the console host).
+        const bool pidFilter = m_procFilter[0] && strspn(m_procFilter, "0123456789") == strlen(m_procFilter);
         for (const auto& p : m_procList)
         {
             if (m_hideInaccessible && !p.accessible) continue;
-            if (m_procFilter[0] && !Contains(p.name, m_procFilter) && std::to_string(p.pid).find(m_procFilter) == std::string::npos)
+            if (m_procAppsOnly && p.title.empty() && !pidFilter) continue;
+            if (m_procFilter[0] && !Contains(p.name, m_procFilter) && !Contains(p.title, m_procFilter) &&
+                std::to_string(p.pid).find(m_procFilter) == std::string::npos)
                 continue;
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
@@ -2284,7 +2512,26 @@ void App::DrawProcessPicker()
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) chosen = p.pid;
             }
             ImGui::TableNextColumn();
+            // The exe's icon, then its name.
+            ImTextureID icon = 0;
+            if (!p.path.empty())
+            {
+                auto it = m_procIcons.find(p.path);
+                if (it != m_procIcons.end()) icon = it->second;
+                else if (iconsLoaded < 6 && ImGui::IsRectVisible(ImVec2(iconSize, iconSize)))
+                {
+                    iconsLoaded++;
+                    icon = m_procIcons[p.path] = LoadExeIcon(p.path, (int)iconSize);
+                }
+            }
+            if (icon) ImGui::Image(icon, ImVec2(iconSize, iconSize));
+            else ImGui::Dummy(ImVec2(iconSize, iconSize));
+            ImGui::SameLine();
             ImGui::TextUnformatted(p.name.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(p.title.c_str());
+            if (!p.title.empty() && ImGui::IsItemHovered() && ImGui::CalcTextSize(p.title.c_str()).x > ImGui::GetColumnWidth())
+                ImGui::SetTooltip("%s", p.title.c_str());
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(p.accessible ? (p.is64 ? "x64" : "x86") : "-");
             ImGui::TableNextColumn();
@@ -2353,13 +2600,26 @@ void App::DrawScanner()
     // Byte patterns are scanned in Search > AOB Scan (wildcards, | offsets, module ranges), not here.
     if (m_opts.type == ValueType::ByteArray && !hasResults) m_opts.type = ValueType::Int32;
     ImGui::BeginDisabled(hasResults);
-    if (ImGui::BeginCombo("##vtype", ValueTypeName(m_opts.type)))
+    if (ImGui::BeginCombo("##vtype", m_opts.allTypes ? "All (number types)" : ValueTypeName(m_opts.type)))
     {
+        // Every number type at once, for when you don't know how the game stores it.
+        if (ImGui::Selectable("All (number types)", m_opts.allTypes))
+        {
+            m_opts.allTypes = true;
+            if (!IsNumeric(m_opts.type)) m_opts.type = ValueType::Int32; // keeps the scan-type list to numbers
+            m_opts.alignment = 4;
+            m_opts.hexInput = false;
+            if (!CompareAllowed(m_opts.compare, m_opts.type, true)) m_opts.compare = ScanCompare::Exact;
+        }
+        ImGui::SetItemTooltip("Byte, 2, 4 and 8 byte integers, Float and Double in one scan.\n"
+                              "Each result keeps the type it was found as.");
+        ImGui::Separator();
         for (int t = 0; t < (int)ValueType::Count; t++)
         {
-            if ((ValueType)t == ValueType::ByteArray) continue;
-            if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)m_opts.type == t))
+            if ((ValueType)t == ValueType::ByteArray || !IsTypeListed((ValueType)t)) continue;
+            if (ImGui::Selectable(ValueTypeName((ValueType)t), !m_opts.allTypes && (int)m_opts.type == t))
             {
+                m_opts.allTypes = false;
                 m_opts.type = (ValueType)t;
                 size_t s = ValueTypeSize(m_opts.type);
                 m_opts.alignment = s ? (int)std::min<size_t>(s, 4) : 1;
@@ -2394,7 +2654,7 @@ void App::DrawScanner()
         ImGui::TextUnformatted(CompareNeedsTwoValues(m_opts.compare) ? "From" : "Value");
         ImGui::SameLine(labelW);
         ImGui::SetNextItemWidth(-FLT_MIN);
-        const char* hint = IsFloat(m_opts.type) ? "100.5" : "100";
+        const char* hint = IsFloat(m_opts.type) && !m_opts.allTypes ? "100.5" : "100";
         if (m_mono) ImGui::PushFont(m_mono);
         enter |= ImGui::InputTextWithHint("##v1", hint, m_value1, sizeof(m_value1), ImGuiInputTextFlags_EnterReturnsTrue);
         if (m_mono) ImGui::PopFont();
@@ -2409,7 +2669,7 @@ void App::DrawScanner()
             if (m_mono) ImGui::PopFont();
         }
         ImGui::SetCursorPosX(labelW);
-        if (IsNumeric(m_opts.type) && !IsFloat(m_opts.type)) ImGui::Checkbox("Hex", &m_opts.hexInput);
+        if (IsNumeric(m_opts.type) && !IsFloat(m_opts.type) && !m_opts.allTypes) ImGui::Checkbox("Hex", &m_opts.hexInput);
         if (m_opts.type == ValueType::String || m_opts.type == ValueType::WString)
             ImGui::Checkbox("Case sensitive", &m_opts.caseSensitive);
     }
@@ -2457,8 +2717,8 @@ void App::DrawScanner()
         const ScanState& st = m_scanner.State();
         ImGui::TextColored(kColAccent, "Found %zu", st.Count());
         ImGui::SameLine();
-        ImGui::TextDisabled("(scan #%llu, %s, %.0f ms)", (unsigned long long)st.scanNumber, ValueTypeName(st.type),
-                            m_scanner.LastDurationMs());
+        ImGui::TextDisabled("(scan #%llu, %s, %.0f ms)", (unsigned long long)st.scanNumber,
+                            st.all ? "all number types" : ValueTypeName(st.type), m_scanner.LastDurationMs());
     }
     if (!m_scanError.empty()) ImGui::TextColored(kColErr, "%s", m_scanError.c_str());
     if (!attached) ImGui::TextDisabled("Attach to a process first (Ctrl+O).");
@@ -2521,7 +2781,7 @@ void App::DrawResults()
     auto addSelected = [&] {
         size_t added = 0;
         m_resSel.ForEach([&](size_t k) {
-            if (added++ < 5000) AddWatch(st.Address(k), st.type, (int)vs);
+            if (added++ < 5000) AddWatch(st.Address(k), st.TypeAt(k), (int)st.SizeAt(k));
         });
         if (added > 5000) Log("Added the first 5000 of " + std::to_string(added) + " selected results");
     };
@@ -2580,10 +2840,12 @@ void App::DrawResults()
 
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                          ImGuiTableFlags_Resizable;
-    if (ImGui::BeginTable("##results", 3, tf))
+    // An "All" scan's results each have their own type: show it in a column of its own.
+    if (ImGui::BeginTable(st.all ? "##resultsall" : "##results", st.all ? 4 : 3, tf))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        if (st.all) ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 0.5f);
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableSetupColumn("Previous", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableHeadersRow();
@@ -2591,7 +2853,7 @@ void App::DrawResults()
         if (m_mono) ImGui::PushFont(m_mono);
         ImGuiListClipper clipper;
         clipper.Begin((int)std::min<size_t>(count, INT_MAX));
-        std::vector<uint8_t> cur(vs);
+        std::vector<uint8_t> cur(std::max<size_t>(vs, 8));
         while (clipper.Step())
         {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
@@ -2599,7 +2861,10 @@ void App::DrawResults()
                 uint64_t a = 0;
                 const uint8_t* prev = nullptr;
                 if (!st.At((size_t)i, a, &prev)) continue;
-                bool ok = m_proc.ReadExact(a, cur.data(), vs);
+                const ValueType rt = st.TypeAt((size_t)i); // this result's type (All scans mix them)
+                const size_t rvs = st.SizeAt((size_t)i);
+                if (cur.size() < rvs) cur.resize(rvs);
+                bool ok = m_proc.ReadExact(a, cur.data(), rvs);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::PushID(i);
@@ -2611,7 +2876,7 @@ void App::DrawResults()
                 if (ImGui::Selectable(label.c_str(), selected,
                                       ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
                 {
-                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) AddWatch(a, st.type, (int)vs);
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) AddWatch(a, rt, (int)rvs);
                     else m_resSel.Click(i);
                 }
                 if (isStatic) ImGui::PopStyleColor();
@@ -2625,15 +2890,15 @@ void App::DrawResults()
                     if (ImGui::MenuItem(n > 1 ? ICON_EDIT "  Change value of selected..." : ICON_EDIT "  Change value..."))
                     {
                         editSelected();
-                        snprintf(m_editBuf, sizeof(m_editBuf), "%s", ok ? FormatValue(st.type, cur.data(), vs, false).c_str() : "");
+                        snprintf(m_editBuf, sizeof(m_editBuf), "%s", ok ? FormatValue(rt, cur.data(), rvs, false).c_str() : "");
                     }
                     ImGui::Separator();
-                    DrawAddressTools(a, st.type, (int)vs);
+                    DrawAddressTools(a, rt, (int)rvs);
                     ImGui::Separator();
                     if (ImGui::MenuItem(n > 1 ? ICON_COPY "  Copy selected addresses" : ICON_COPY "  Copy address", "Ctrl+C"))
                         copySelected();
                     if (ImGui::MenuItem(ICON_COPY "  Copy value", nullptr, false, ok))
-                        ImGui::SetClipboardText(FormatValue(st.type, cur.data(), vs, false).c_str());
+                        ImGui::SetClipboardText(FormatValue(rt, cur.data(), rvs, false).c_str());
                     ImGui::Separator();
                     if (ImGui::MenuItem("Select all", "Ctrl+A")) m_resSel.SelectAll();
                     if (ImGui::MenuItem("Clear selection", "Esc", false, n > 0)) m_resSel.Clear();
@@ -2643,19 +2908,24 @@ void App::DrawResults()
                 ImGui::PopID();
                 if (isStatic) ImGui::SetItemTooltip("Static address inside %s", m.name.c_str());
 
+                if (st.all)
+                {
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(Syntax::TypeColor(rt), "%s", ValueTypeName(rt));
+                }
                 ImGui::TableNextColumn();
                 if (ok)
                 {
-                    bool changed = memcmp(cur.data(), prev, vs) != 0;
-                    std::string v = FormatValue(st.type, cur.data(), vs, false);
-                    ImGui::TextColored(changed ? kColChanged : Syntax::TypeColor(st.type), "%s", v.c_str());
+                    bool changed = memcmp(cur.data(), prev, rvs) != 0;
+                    std::string v = FormatValue(rt, cur.data(), rvs, false);
+                    ImGui::TextColored(changed ? kColChanged : Syntax::TypeColor(rt), "%s", v.c_str());
                 }
                 else
                 {
                     ImGui::TextDisabled("??");
                 }
                 ImGui::TableNextColumn();
-                ImGui::TextDisabled("%s", FormatValue(st.type, prev, vs, false).c_str());
+                ImGui::TextDisabled("%s", FormatValue(rt, prev, rvs, false).c_str());
             }
         }
         if (m_mono) ImGui::PopFont();
@@ -2686,7 +2956,14 @@ void App::DrawEditValuePopup()
     }
     else if (m_editWatch == -2)
     {
-        type = m_scanner.State().type;
+        // An "All" scan's results are each written as their own type.
+        const ScanState& st = m_scanner.State();
+        type = st.type;
+        bool first = true;
+        if (st.all)
+            m_resSel.ForEach([&](size_t k) {
+                if (first && k < st.Count()) type = st.TypeAt(k), first = false;
+            });
         ImGui::Text("Set %zu selected result(s)", m_resSel.Count());
     }
     else if (m_editWatch == -3)
@@ -2712,7 +2989,8 @@ void App::DrawEditValuePopup()
     if (apply)
     {
         ParsedValue pv = ParseValue(type, m_editBuf, hex);
-        if (!pv.ok)
+        const bool perResult = m_editWatch == -2 && m_scanner.State().all; // parsed per result below
+        if (!pv.ok && !perResult)
         {
             Log(std::string("Invalid value for ") + ValueTypeName(type));
         }
@@ -2730,11 +3008,15 @@ void App::DrawEditValuePopup()
         else if (m_editWatch == -2)
         {
             const ScanState& st = m_scanner.State();
-            int fails = 0;
+            int fails = 0, skipped = 0;
             m_resSel.ForEach([&](size_t k) {
-                if (k < st.Count() && !m_proc.Write(st.Address(k), pv.bytes.data(), pv.bytes.size())) fails++;
+                if (k >= st.Count()) return;
+                ParsedValue v = perResult ? ParseValue(st.TypeAt(k), m_editBuf, false) : pv;
+                if (!v.ok) skipped++; // 1.5 can't go in an integer
+                else if (!m_proc.Write(st.Address(k), v.bytes.data(), v.bytes.size())) fails++;
             });
             if (fails) Log(std::to_string(fails) + " writes failed");
+            if (skipped) Log(std::to_string(skipped) + " results skipped: the value doesn't fit their type");
         }
         else if (m_editWatch == -3)
         {
@@ -3046,6 +3328,7 @@ void App::DrawAddressList()
         {
             WatchEntry& w = m_watches[i];
             ImGui::PushID(i);
+            bool openNames = false; // "Name values..." picked this frame
             ImGui::TableNextRow(0, ImGui::GetFrameHeight());
 
             size_t sz = WatchSize(w);
@@ -3120,7 +3403,7 @@ void App::DrawAddressList()
             if (typeOpen)
             {
                 for (int t = 0; t < (int)ValueType::Count; t++)
-                    if (ImGui::Selectable(ValueTypeName((ValueType)t), (int)w.type == t))
+                    if (IsTypeListed((ValueType)t) && ImGui::Selectable(ValueTypeName((ValueType)t), (int)w.type == t))
                     {
                         auto retype = [&](WatchEntry& o) { o.type = (ValueType)t; o.frozen = false; };
                         if (multi) forSelected(retype);
@@ -3142,11 +3425,17 @@ void App::DrawAddressList()
             ImGui::TableNextColumn();
             if (m_mono) ImGui::PushFont(m_mono);
             std::string val = readOk ? FormatValue(w.type, buf.data(), sz, w.hex) : "??";
+            // Named values show the name (the number when none matches); one click lists them.
+            const bool named = readOk && !w.names.empty() && IsNumeric(w.type);
+            const NamedValue* nv = named ? MatchNamedValue(w.type, w.names, buf.data(), sz) : nullptr;
+            const std::string shown = named ? (nv ? nv->name : val) + "  " ICON_CHEVRON_DOWN : val;
             // Frozen values glow in the accent; others take their type's colour.
             ImGui::PushStyleColor(ImGuiCol_Text, w.frozen ? kColAccent : readOk ? Syntax::TypeColor(w.type) : Syntax::kDim);
-            if (ImGui::Selectable((val + "##val").c_str(), false, ImGuiSelectableFlags_AllowDoubleClick))
+            if (nv && m_mono) ImGui::PopFont(); // names read as words
+            if (ImGui::Selectable((shown + "##val").c_str(), false, ImGuiSelectableFlags_AllowDoubleClick))
             {
-                if (!ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) clickRow = i;
+                if (named && !multi) ImGui::OpenPopup("##wpick");
+                else if (!ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) clickRow = i;
                 else if (multi) editSelected();
                 else if (readOk)
                 {
@@ -3156,9 +3445,29 @@ void App::DrawAddressList()
                 }
             }
             ImGui::PopStyleColor();
-            if (m_mono) ImGui::PopFont();
+            if (m_mono && !nv) ImGui::PopFont();
             rowContext();
-            ImGui::SetItemTooltip("Double-click to change the value");
+            if (nv) ImGui::SetItemTooltip("%s = %s\nClick to pick another", nv->name.c_str(), val.c_str());
+            else ImGui::SetItemTooltip(named ? "Click to pick a value" : "Double-click to change the value");
+            if (ImGui::BeginPopup("##wpick"))
+            {
+                ParsedValue pv;
+                if (NamedValuesPicker(w.type, w.names, ParseValue(w.type, val, w.hex), pv))
+                {
+                    if (!w.resolved || !m_proc.Write(w.address, pv.bytes.data(), pv.bytes.size())) Log("Write failed: " + w.expression);
+                    else if (w.frozen) w.frozenBytes = pv.bytes;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::Separator();
+                if (ImGui::Selectable(ICON_EDIT "  Type a value...", false, 0, ImVec2(Px(220), 0)))
+                {
+                    m_editWatch = i;
+                    snprintf(m_editBuf, sizeof(m_editBuf), "%s", val.c_str());
+                    m_openEditPopup = true;
+                }
+                if (ImGui::Selectable(ICON_SETTINGS "  Edit names...", false, 0, ImVec2(Px(220), 0))) openNames = true;
+                ImGui::EndPopup();
+            }
 
             if (ImGui::BeginPopup("##wctx"))
             {
@@ -3172,7 +3481,7 @@ void App::DrawAddressList()
                     if (ImGui::BeginMenu(ICON_SETTINGS "  Set type"))
                     {
                         for (int t = 0; t < (int)ValueType::Count; t++)
-                            if (ImGui::MenuItem(ValueTypeName((ValueType)t)))
+                            if (IsTypeListed((ValueType)t) && ImGui::MenuItem(ValueTypeName((ValueType)t)))
                                 forSelected([&](WatchEntry& o) { o.type = (ValueType)t; o.frozen = false; });
                         ImGui::EndMenu();
                     }
@@ -3209,6 +3518,8 @@ void App::DrawAddressList()
                     if (w.resolved) ImGui::SetItemTooltip("%s (where it points right now)", ToHex(w.address).c_str());
                     if (ImGui::MenuItem(ICON_COPY "  Copy value")) ImGui::SetClipboardText(val.c_str());
                     ImGui::MenuItem("Show as hex", nullptr, &w.hex);
+                    if (IsNumeric(w.type) && ImGui::MenuItem(ICON_LIST "  Name values...")) openNames = true;
+                    if (IsNumeric(w.type)) ImGui::SetItemTooltip("Give values names (0 = Off, 1 = On, ...) to show and pick from");
                     if (ImGui::MenuItem("Dereference (wrap in [ ])")) w.expression = "[" + w.expression + "]";
                     if (ImGui::MenuItem(ICON_ADD "  Duplicate", "Ctrl+D")) dupIdx = i;
                     if (ImGui::MenuItem(ICON_PIN "  Add to cheat table")) TableAddWatches(true);
@@ -3221,6 +3532,17 @@ void App::DrawAddressList()
                     if (ImGui::MenuItem("Move down", nullptr, false, i + 1 < (int)m_watches.size())) { moveFrom = i; moveTo = i + 1; }
                     if (ImGui::MenuItem(ICON_DELETE "  Delete", "Del")) removeIdx = i;
                 }
+                ImGui::EndPopup();
+            }
+            if (openNames)
+            {
+                ImGui::OpenPopup("##wnames");
+                openNames = false;
+            }
+            if (ImGui::BeginPopup("##wnames"))
+            {
+                ImGui::TextDisabled("Names for %s", w.description.c_str());
+                NamedValuesEditor(w.type, w.names);
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -3511,6 +3833,14 @@ void App::DrawAbout()
     ImGui::BulletText("Type hex digits to edit, Tab to edit ASCII.");
     ImGui::BulletText("Recently changed bytes flash red.");
     ImGui::BulletText("Right-click: follow pointer, copy, fill, add to list.");
+    ImGui::BulletText("Ctrl+F find (bytes, text, values), F3 / Shift+F3 next / previous, Ctrl+B bookmark.");
+    ImGui::BulletText("Names work anywhere an address goes: kernel32!CreateFileW, game.exe!main+10.");
+    ImGui::Spacing();
+    ImGui::TextColored(kColAccent, "Breakpoints (stop the game on an instruction)");
+    ImGui::BulletText("Instruction view: F2 sets or removes a breakpoint (or right-click > Breakpoint).");
+    ImGui::BulletText("When one is hit the whole game freezes; Tools > Breakpoints shows registers and the stack.");
+    ImGui::BulletText("F9 continue, F7 step into, F8 step over, Shift+F8 step out.");
+    ImGui::BulletText("Double-click a register to change it. Remove all lets the game run on.");
     ImGui::Spacing();
     ImGui::TextColored(kColAccent, "Find out what writes / accesses an address");
     ImGui::BulletText("Right-click an address list entry (or bytes in the memory view).");

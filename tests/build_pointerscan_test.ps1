@@ -23,7 +23,7 @@ function Invoke-Cl($arch, $cmd) {
 }
 
 $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX'
-$src = @('tests\pointerscan_test.cpp', 'src\scan\pointerscan.cpp', 'src\core\target.cpp', 'src\core\values.cpp') |
+$src = @('tests\pointerscan_test.cpp', 'src\scan\pointerscan.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp') |
     ForEach-Object { "`"$(Join-Path $root $_)`"" }
 Invoke-Cl 'x64' "cd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:pointerscan_test.exe /link user32.lib advapi32.lib"
 $tt = "`"$(Join-Path $root 'testtarget\main.cpp')`""

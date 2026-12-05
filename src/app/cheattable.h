@@ -77,6 +77,8 @@ struct CtJob
     ~CtJob() { if (thread.joinable()) thread.join(); }
 };
 
+using CtOption = NamedValue; // named values of a value entry
+
 struct CtEntry
 {
     int id = 0;               // unique within the loaded table (also the C++ channel)
@@ -90,6 +92,7 @@ struct CtEntry
     ValueType type = ValueType::Int32;
     int length = 32;          // strings / byte arrays
     bool hex = false;
+    std::vector<CtOption> options; // named values (numeric types)
     std::vector<uint8_t> frozenBytes; // runtime
 
     // Asm / C++

@@ -1,6 +1,10 @@
 #pragma once
 #include "imgui.h"
 
+// A small RGBA image as a texture for ImGui::Image (main.cpp), and freeing one. 0 if it can't be made.
+ImTextureID MakeTextureRGBA(const void* pixels, int w, int h);
+void FreeTexture(ImTextureID id);
+
 // Scales a layout size designed at a 16px font to the current (DPI-scaled) font size.
 inline float Px(float v) { return v * ImGui::GetFontSize() / 16.f; }
 

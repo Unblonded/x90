@@ -155,6 +155,94 @@ int main()
         VirtualFree(mem, 0, MEM_RELEASE);
     }
 
+    // 5. "All" scan: one value stored as an int, a float and a double is found as each type; a
+    // Next Scan with a value only a float can hold drops the integers.
+    {
+        uint8_t* mem = (uint8_t*)VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        const int32_t i = 1234567;
+        const float f = 1234567.0f;
+        const double d = 1234567.0;
+        memcpy(mem + 0x100, &i, 4);
+        memcpy(mem + 0x200, &f, 4);
+        memcpy(mem + 0x300, &d, 8);
+        ScanOptions o = Around(mem, 0x1000);
+        o.allTypes = true;
+        o.value1 = "1234567";
+        auto typeOf = [&](uint64_t a) {
+            const ScanState& st = s.State();
+            for (size_t k = 0; k < st.Count(); k++)
+                if (st.Address(k) == a) return st.TypeAt(k);
+            return ValueType::Count;
+        };
+        if (Run(s, p, o, true))
+        {
+            CHECK(s.State().all, "all: state isn't marked as an All scan");
+            CHECK(typeOf((uint64_t)(mem + 0x100)) == ValueType::Int32, "all: the int wasn't found as Int32");
+            CHECK(typeOf((uint64_t)(mem + 0x200)) == ValueType::Float, "all: the float wasn't found as Float");
+            CHECK(typeOf((uint64_t)(mem + 0x300)) == ValueType::Double, "all: the double wasn't found as Double");
+        }
+        const float f2 = 1234567.5f;
+        memcpy(mem + 0x200, &f2, 4);
+        o.value1 = "1234567.5";
+        if (Run(s, p, o, false))
+        {
+            CHECK(s.State().Count() == 1, "all next: %zu results, expected just the float", s.State().Count());
+            CHECK(typeOf((uint64_t)(mem + 0x200)) == ValueType::Float, "all next: the float is gone");
+        }
+        VirtualFree(mem, 0, MEM_RELEASE);
+    }
+
+    // 6. Custom types: big-endian, XOR'd, and scaled values are found by their shown value.
+    {
+        CustomType& be = CustomTypeDef(ValueType::Custom1);
+        be = CustomType{};
+        be.used = true;
+        be.name = "BE";
+        be.bigEndian = true;
+        CustomType& xr = CustomTypeDef(ValueType::Custom2);
+        xr = CustomType{};
+        xr.used = true;
+        xr.name = "XOR";
+        xr.xorKey = 0x5A5A5A5A;
+        CustomType& sc = CustomTypeDef(ValueType::Custom3);
+        sc = CustomType{};
+        sc.used = true;
+        sc.name = "Scaled";
+        sc.scale = 0.01;
+        uint8_t* mem = (uint8_t*)VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        const uint8_t beBytes[4] = { 0x00, 0x12, 0xD6, 0x87 }; // 1234567 big-endian
+        memcpy(mem + 0x100, beBytes, 4);
+        const uint32_t x = 1234567u ^ 0x5A5A5A5Au;
+        memcpy(mem + 0x200, &x, 4);
+        const int32_t raw = 1050; // shown 10.5
+        memcpy(mem + 0x300, &raw, 4);
+        ScanOptions o = Around(mem, 0x1000);
+        o.type = ValueType::Custom1;
+        o.value1 = "1234567";
+        if (Run(s, p, o, true)) CHECK(Has(s, (uint64_t)(mem + 0x100)), "custom: big-endian value not found");
+        o.type = ValueType::Custom2;
+        if (Run(s, p, o, true)) CHECK(Has(s, (uint64_t)(mem + 0x200)), "custom: XOR'd value not found");
+        o.type = ValueType::Custom3;
+        o.value1 = "10.5";
+        if (Run(s, p, o, true)) CHECK(Has(s, (uint64_t)(mem + 0x300)), "custom: scaled value not found");
+        o.compare = ScanCompare::Between;
+        o.value1 = "11";
+        o.value2 = "10"; // reversed
+        if (Run(s, p, o, true)) CHECK(Has(s, (uint64_t)(mem + 0x300)), "custom: scaled between not found");
+        // Writing goes the other way: 12.34 is stored as 1234.
+        const ParsedValue w = ParseValue(ValueType::Custom3, "12.34", false);
+        int32_t stored = 0;
+        if (w.ok) memcpy(&stored, w.bytes.data(), 4);
+        CHECK(w.ok && stored == 1234, "custom: 12.34 encoded as %d", stored);
+        CHECK(FormatValue(ValueType::Custom1, beBytes, 4, false) == "1234567", "custom: BE formats as %s",
+              FormatValue(ValueType::Custom1, beBytes, 4, false).c_str());
+        // A definition survives its settings line.
+        CustomType back;
+        CHECK(CustomTypeFromLine(CustomTypeToLine(xr), back) && back.xorKey == xr.xorKey && back.name == "XOR",
+              "custom: line round trip");
+        VirtualFree(mem, 0, MEM_RELEASE);
+    }
+
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

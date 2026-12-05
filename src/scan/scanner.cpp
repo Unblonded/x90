@@ -198,6 +198,12 @@ bool MatchT(const Ctx& c, const uint8_t* cur, const uint8_t* prev)
     return MatchNum<T>(c, x, y);
 }
 
+// Custom types compare their shown values (decoded, scaled) as doubles; c.a / c.b hold doubles.
+bool MatchCustom(const Ctx& c, const uint8_t* cur, const uint8_t* prev)
+{
+    return MatchNum<double>(c, NumericAsDouble(c.type, cur), prev ? NumericAsDouble(c.type, prev) : 0.0);
+}
+
 using MatchFn = bool (*)(const Ctx&, const uint8_t*, const uint8_t*);
 
 MatchFn PickMatcher(ValueType t)
@@ -214,7 +220,7 @@ MatchFn PickMatcher(ValueType t)
     case ValueType::UInt64: return &MatchT<uint64_t>;
     case ValueType::Float: return &MatchT<float>;
     case ValueType::Double: return &MatchT<double>;
-    default: return &MatchBytes;
+    default: return IsCustom(t) ? &MatchCustom : &MatchBytes;
     }
 }
 
@@ -245,6 +251,15 @@ void ScanRunNum(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, 
         memcpy(&cur, buf + p, sizeof(T));
         if (MatchNum<T>(c, cur, T{})) out.Add(p, buf + p, sizeof(T));
     }
+}
+
+void ScanRunCustom(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, size_t runEnd, Output& out)
+{
+    if (runEnd < c.vsize) return;
+    const size_t last = std::min(posLimit, runEnd - c.vsize + 1);
+    size_t p = (from + c.step - 1) / c.step * c.step;
+    for (; p < last; p += c.step)
+        if (c.cmp == ScanCompare::Unknown || MatchCustom(c, buf + p, nullptr)) out.Add(p, buf + p, c.vsize);
 }
 
 void ScanRunBytes(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, size_t runEnd, Output& out)
@@ -280,7 +295,10 @@ void ScanRun(const Ctx& c, const uint8_t* buf, size_t from, size_t posLimit, siz
     case ValueType::UInt64: ScanRunNum<uint64_t>(c, buf, from, posLimit, runEnd, out); break;
     case ValueType::Float: ScanRunNum<float>(c, buf, from, posLimit, runEnd, out); break;
     case ValueType::Double: ScanRunNum<double>(c, buf, from, posLimit, runEnd, out); break;
-    default: ScanRunBytes(c, buf, from, posLimit, runEnd, out); break;
+    default:
+        if (IsCustom(c.type)) ScanRunCustom(c, buf, from, posLimit, runEnd, out);
+        else ScanRunBytes(c, buf, from, posLimit, runEnd, out);
+        break;
     }
 }
 
@@ -351,7 +369,21 @@ bool BuildCtx(const ScanOptions& o, Ctx& c, std::string& err)
             if (!c.v2.ok) { err = "Invalid second value: '" + o.value2 + "'"; return false; }
         }
     }
-    if (IsNumeric(o.type))
+    if (IsCustom(o.type))
+    {
+        // Compared as shown values (doubles): "10.5" with a 0.01 scale finds a stored 1050.
+        c.vsize = ValueTypeSize(o.type);
+        if (!c.vsize) { err = "That custom type isn't defined"; return false; }
+        c.step = o.fastScan ? (size_t)std::max(1, o.alignment) : 1;
+        double a = c.v1.ok ? NumericAsDouble(o.type, c.v1.bytes.data()) : 0.0;
+        double b = c.v2.ok ? NumericAsDouble(o.type, c.v2.bytes.data()) : 0.0;
+        if (c.cmp == ScanCompare::Between && a > b) std::swap(a, b);
+        memcpy(c.a, &a, 8);
+        memcpy(c.b, &b, 8);
+        // Whole numbers match exactly; decimals within half the last typed digit, like floats.
+        c.tol = IsFloat(o.type) ? std::max(c.v1.floatTolerance, 1e-9) : 0.5;
+    }
+    else if (IsNumeric(o.type))
     {
         c.vsize = ValueTypeSize(o.type);
         c.step = o.fastScan ? (size_t)std::max(1, o.alignment) : 1;
@@ -492,9 +524,25 @@ void Finalize(ScanState& st)
 }
 } // namespace
 
+const ScanState* ScanState::PartOf(size_t& i) const
+{
+    if (!all) return nullptr;
+    for (const auto& p : parts)
+    {
+        if (i < p->total) return p.get();
+        i -= (size_t)p->total;
+    }
+    return nullptr;
+}
+
 bool ScanState::At(size_t i, uint64_t& address, const uint8_t** previous) const
 {
     if (i >= total) return false;
+    if (all)
+    {
+        const ScanState* p = PartOf(i);
+        return p && p->At(i, address, previous);
+    }
     auto it = std::upper_bound(chunks.begin(), chunks.end(), (uint64_t)i,
                                [](uint64_t v, const ResultChunk& c) { return v < c.first; });
     const ResultChunk& c = *(it - 1);
@@ -533,6 +581,14 @@ size_t ScanState::MemoryBytes() const
 {
     size_t n = chunks.capacity() * sizeof(ResultChunk);
     if (store && !store->OnDisk()) n += (size_t)store->Size();
+    for (const auto& p : parts) n += p->MemoryBytes();
+    return n;
+}
+
+size_t ScanState::DiskBytes() const
+{
+    size_t n = store && store->OnDisk() ? (size_t)store->Size() : 0;
+    for (const auto& p : parts) n += p->DiskBytes();
     return n;
 }
 
@@ -629,8 +685,9 @@ Scanner::~Scanner()
 
 float Scanner::Progress() const
 {
-    uint64_t t = m_total.load();
-    return t ? (float)((double)m_done.load() / (double)t) : 0.f;
+    const uint64_t t = m_total.load();
+    const double f = t ? std::min(1.0, (double)m_done.load() / (double)t) : 0.0;
+    return (float)((m_pass.load() + f) / std::max(1, m_passes.load()));
 }
 
 void Scanner::Cancel() { m_cancel = true; }
@@ -667,11 +724,30 @@ bool Scanner::Start(const Process& proc, const ScanOptions& opts, bool first, st
     {
         if (!m_state.valid) { error = "No previous scan"; return false; }
         if (opts.compare == ScanCompare::Unknown) { error = "'Unknown initial value' is only for a first scan"; return false; }
-        if (opts.type != m_state.type) { error = "Value type differs from the previous scan"; return false; }
+        if (opts.allTypes != m_state.all || (!opts.allTypes && opts.type != m_state.type))
+        {
+            error = "Value type differs from the previous scan";
+            return false;
+        }
     }
     Ctx c;
-    if (!BuildCtx(opts, c, error)) return false;
-    if (!first && !IsNumeric(opts.type) && c.vsize != 0 && c.vsize != m_state.valueSize)
+    if (opts.allTypes)
+    {
+        // Fine as long as the value is a valid number of at least one of the types.
+        std::string firstErr;
+        bool any = false;
+        for (ValueType t : kAllScanTypes)
+        {
+            ScanOptions o = opts;
+            o.type = t;
+            std::string e;
+            if (BuildCtx(o, c, e)) any = true;
+            else if (firstErr.empty()) firstErr = e;
+        }
+        if (!any) { error = firstErr; return false; }
+    }
+    else if (!BuildCtx(opts, c, error)) return false;
+    if (!first && !opts.allTypes && !IsNumeric(opts.type) && c.vsize != 0 && c.vsize != m_state.valueSize)
     {
         error = "Pattern length differs from the previous scan";
         return false;
@@ -689,6 +765,8 @@ bool Scanner::Start(const Process& proc, const ScanOptions& opts, bool first, st
     m_cancel = false;
     m_done = 0;
     m_total = 1;
+    m_pass = 0;
+    m_passes = 1;
     m_busy = true;
     m_lastError.clear();
     const Process* p = &proc;
@@ -727,12 +805,10 @@ void Scanner::Update()
     m_busy = false;
 }
 
-void Scanner::RunFirst(const Process* proc, ScanOptions o)
+std::unique_ptr<ScanState> Scanner::FirstPass(const Process* proc, const ScanOptions& o, std::string& err)
 {
-    auto t0 = std::chrono::steady_clock::now();
     Ctx c;
-    std::string err;
-    BuildCtx(o, c, err);
+    if (!BuildCtx(o, c, err)) return nullptr;
     const size_t vs = c.vsize;
     const size_t overlap = vs > 0 ? vs - 1 : 0;
 
@@ -777,6 +853,7 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
             total += span;
         }
     }
+    m_done = 0;
     m_total = std::max<uint64_t>(1, total);
 
     // No chunk stores more than its dense layout, so that bounds an in-memory store.
@@ -785,11 +862,7 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
 
     auto st = std::make_unique<ScanState>();
     st->store = std::make_unique<ResultStore>();
-    if (!st->store->Open(m_useTempFile, bound, err))
-    {
-        Finish(nullptr, 0, err);
-        return;
-    }
+    if (!st->store->Open(m_useTempFile, bound, err)) return nullptr;
     ResultStore& store = *st->store;
     st->type = o.type;
     st->valueSize = vs;
@@ -819,30 +892,19 @@ void Scanner::RunFirst(const Process* proc, ScanOptions o)
 
     if (m_cancel)
     {
-        st.reset();
-        Finish(nullptr, 0, "Scan cancelled");
-        return;
+        err = "Scan cancelled";
+        return nullptr;
     }
-
-    if (!store.Seal(err))
-    {
-        st.reset();
-        Finish(nullptr, 0, err);
-        return;
-    }
+    if (!store.Seal(err)) return nullptr;
     Finalize(*st);
     st->valid = true;
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    Finish(std::move(st), ms, {});
+    return st;
 }
 
-void Scanner::RunNext(const Process* proc, ScanOptions o)
+std::unique_ptr<ScanState> Scanner::NextPass(const Process* proc, const ScanState& old, const ScanOptions& o, std::string& err)
 {
-    auto t0 = std::chrono::steady_clock::now();
-    const ScanState& old = m_state; // read-only while busy
     Ctx c;
-    std::string err;
-    BuildCtx(o, c, err);
+    if (!BuildCtx(o, c, err)) return nullptr;
     c.vsize = old.valueSize;
     c.step = old.step;
     const size_t vs = old.valueSize, step = old.step;
@@ -851,11 +913,7 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
     auto st = std::make_unique<ScanState>();
     st->store = std::make_unique<ResultStore>();
     // A chunk never grows on a Next Scan, so the old size (plus alignment slack) bounds the new one.
-    if (!st->store->Open(m_useTempFile, old.StoredBytes() + old.chunks.size() * 16 + 16, err))
-    {
-        Finish(nullptr, 0, err);
-        return;
-    }
+    if (!st->store->Open(m_useTempFile, old.StoredBytes() + old.chunks.size() * 16 + 16, err)) return nullptr;
     ResultStore& store = *st->store;
     st->type = old.type;
     st->valueSize = vs;
@@ -865,6 +923,7 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
 
     uint64_t total = 0;
     for (const auto& oc : old.chunks) total += oc.span;
+    m_done = 0;
     m_total = std::max<uint64_t>(1, total);
 
     ParallelForWith<Workspace>(old.chunks.size(), 32, [&](size_t i, Workspace& ws) {
@@ -923,19 +982,115 @@ void Scanner::RunNext(const Process* proc, ScanOptions o)
 
     if (m_cancel)
     {
-        st.reset();
-        Finish(nullptr, 0, "Scan cancelled");
-        return;
+        err = "Scan cancelled";
+        return nullptr;
     }
-
-    if (!store.Seal(err))
-    {
-        st.reset();
-        Finish(nullptr, 0, err);
-        return;
-    }
+    if (!store.Seal(err)) return nullptr;
     Finalize(*st);
     st->valid = true;
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    Finish(std::move(st), ms, {});
+    return st;
+}
+
+namespace
+{
+// An "All" state from its parts: empty parts dropped, results counted.
+std::unique_ptr<ScanState> Combine(std::vector<std::unique_ptr<ScanState>> parts, uint64_t scanNumber, bool snapshot)
+{
+    auto st = std::make_unique<ScanState>();
+    st->all = true;
+    st->valid = true;
+    st->scanNumber = scanNumber;
+    st->snapshot = snapshot;
+    for (auto& p : parts)
+        if (p && p->total)
+        {
+            st->total += p->total;
+            st->parts.push_back(std::move(p));
+        }
+    // Something has to describe the state as a whole (results views fall back to these).
+    if (!st->parts.empty())
+    {
+        st->type = st->parts[0]->type;
+        st->valueSize = st->parts[0]->valueSize;
+        st->step = st->parts[0]->step;
+    }
+    return st;
+}
+} // namespace
+
+void Scanner::RunFirst(const Process* proc, ScanOptions o)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string err;
+    std::unique_ptr<ScanState> st;
+    if (!o.allTypes) st = FirstPass(proc, o, err);
+    else
+    {
+        // One pass per type; a type the value isn't valid for (1.5 for the integers) is skipped.
+        std::vector<std::unique_ptr<ScanState>> parts;
+        m_passes = (int)std::size(kAllScanTypes);
+        for (int k = 0; k < (int)std::size(kAllScanTypes) && !m_cancel; k++)
+        {
+            m_pass = k;
+            ScanOptions po = o;
+            po.type = kAllScanTypes[k];
+            // A narrow type is aligned to its own size at most: a 2-byte value can sit at any even address.
+            po.alignment = std::min<int>(o.alignment, (int)ValueTypeSize(po.type));
+            std::string perr;
+            Ctx probe;
+            if (!BuildCtx(po, probe, perr)) continue;
+            auto part = FirstPass(proc, po, perr);
+            if (!part)
+            {
+                if (m_cancel) break;
+                err = perr;
+                parts.clear();
+                break;
+            }
+            parts.push_back(std::move(part));
+        }
+        if (m_cancel) err = "Scan cancelled";
+        if (err.empty()) st = Combine(std::move(parts), 1, o.compare == ScanCompare::Unknown);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!st) Finish(nullptr, 0, err.empty() ? "Scan failed" : err);
+    else Finish(std::move(st), ms, {});
+}
+
+void Scanner::RunNext(const Process* proc, ScanOptions o)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    const ScanState& old = m_state; // read-only while busy
+    std::string err;
+    std::unique_ptr<ScanState> st;
+    if (!old.all) st = NextPass(proc, old, o, err);
+    else
+    {
+        std::vector<std::unique_ptr<ScanState>> parts;
+        m_passes = std::max<int>(1, (int)old.parts.size());
+        for (int k = 0; k < (int)old.parts.size() && !m_cancel; k++)
+        {
+            m_pass = k;
+            const ScanState& op = *old.parts[k];
+            ScanOptions po = o;
+            po.type = op.type;
+            std::string perr;
+            Ctx probe;
+            if (!BuildCtx(po, probe, perr)) continue; // can't hold that value: no results of this type left
+            auto part = NextPass(proc, op, po, perr);
+            if (!part)
+            {
+                if (m_cancel) break;
+                err = perr;
+                parts.clear();
+                break;
+            }
+            parts.push_back(std::move(part));
+        }
+        if (m_cancel) err = "Scan cancelled";
+        if (err.empty()) st = Combine(std::move(parts), old.scanNumber + 1, false);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!st) Finish(nullptr, 0, err.empty() ? "Scan failed" : err);
+    else Finish(std::move(st), ms, {});
 }

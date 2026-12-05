@@ -17,6 +17,7 @@
 #include "scan/scanner.h"
 #include "ui/selection.h"
 #include "code/tracer.h"
+#include "code/breakdbg.h"
 #include "code/vehtracer.h"
 #include "code/codefilter.h"
 #include "core/values.h"
@@ -57,6 +58,7 @@ struct WatchEntry
     bool hex = false;
     bool frozen = false;
     std::vector<uint8_t> frozenBytes;
+    std::vector<NamedValue> names; // named values ("1" = On): shown instead of the number, picked from a list
 
     // Runtime
     uint64_t address = 0;
@@ -196,6 +198,8 @@ private:
     std::vector<ProcessInfo> m_procList;
     char m_procFilter[128] = "";
     bool m_hideInaccessible = true;
+    bool m_procAppsOnly = true;                      // attach list: only processes with a window
+    std::map<std::string, ImTextureID> m_procIcons;  // exe path -> its icon (0 = has none)
 
     // Scanner UI
     ScanOptions m_opts;
@@ -248,7 +252,23 @@ private:
     // the injected VEH debugger; m_debuggerMode picks which Dbg() returns.
     AccessTracer m_tracer;
     VehTracer m_veh;
+    // Code breakpoints that stop the game (int3 + stepping): the Breakpoints window.
+    BreakDebugger m_bp;
+    bool m_showBreak = false;
+    bool m_breakFocused = false;
+    uint64_t m_bpSeenStops = 0;
+    std::string m_bpError;
+    int m_bpEditReg = -1;
+    bool m_bpEditFocus = false;
+    char m_bpEditBuf[64] = "";
+    void DrawBreakpoints();
+    void DebuggerKeys();
+    void ToggleBreakpoint(uint64_t a);
+    std::string CodeName(uint64_t a); // mod!Function+x where there's a symbol, else module+offset
     int m_debuggerMode = 0; // 0 = Windows debugger, 1 = VEH (injected)
+    bool m_symbolsOn = true;       // debug symbols (PDBs, exports) for the attached game
+    bool m_symbolsDownload = true; // ... including Windows' own PDBs from Microsoft's symbol server
+    void StartSymbols();
     ITracer* Dbg() { return m_debuggerMode == 1 ? (ITracer*)&m_veh : (ITracer*)&m_tracer; }
     std::vector<TraceWindow> m_traces;
     int m_nextTraceId = 1;

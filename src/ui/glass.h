@@ -63,6 +63,9 @@ void AsmLogo(ImDrawList* dl, ImVec2 p0, float size, ImFont* mono);
 // Filled off-white button for a panel's primary action. Honours BeginDisabled().
 bool AccentButton(const char* label, const ImVec2& size = ImVec2(0, 0));
 
+// One side of a two-or-more-way switch: lit while `on`. Place the parts with SameLine(0, 0).
+bool SegmentedButton(const char* label, bool on);
+
 // Centred placeholder for a panel with nothing to show: icon badge, title, hint and an
 // optional call-to-action button. Fills the remaining content region; returns true when clicked.
 bool EmptyState(const char* icon, const char* title, const char* hint, const char* action = nullptr);
