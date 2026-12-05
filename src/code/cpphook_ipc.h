@@ -37,7 +37,7 @@ enum GuiType : uint8_t
     kGuiSliderInt,      // ival, imin, imax
     kGuiSliderFloat,    // fval, fmin, fmax
     kGuiButton,         // clicks: host increments on press; DLL reads
-    kGuiText,           // text[]: display-only label
+    kGuiText,           // text[]: display-only line; label is "##text@line:col" (where Text() is in the code)
     kGuiSeparator,      // no data
     kGuiInputInt,       // ival
     kGuiInputFloat,     // fval

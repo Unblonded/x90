@@ -152,6 +152,9 @@ template <class T> struct Ref
     Ref& operator|=(T v) { return *this = (T)(Get() | v); }
     Ref& operator&=(T v) { return *this = (T)(Get() & v); }
     Ref& operator^=(T v) { return *this = (T)(Get() ^ v); }
+    Ref& operator%=(T v) { return *this = (T)(Get() % v); }
+    Ref& operator<<=(int n) { return *this = (T)(Get() << n); }
+    Ref& operator>>=(int n) { return *this = (T)(Get() >> n); }
     Ref& operator++() { return *this += (T)1; }
     Ref& operator--() { return *this -= (T)1; }
     T operator++(int) { T v = Get(); *this = (T)(v + 1); return v; }
@@ -269,9 +272,19 @@ inline void PrintText(const char* fmt, ...)
     PrintRaw(line, (size_t)n);
 }
 
-// printf-style. A Mem<T>(...) argument is passed as its value, so Print("%d", Mem<int>(a)) works.
-template <class T> inline T PrintArg(T v) { return v; }
-template <class T> inline T PrintArg(Ref<T> r) { return r.Get(); }
+// printf-style. A Mem<T>(...) argument is passed as its value, so Print("%d", Mem<int>(a)) works, and a
+// std::string as its text for %s (passing the object itself to printf would print garbage).
+namespace detail
+{
+template <class T> struct IsRef : std::false_type {};
+template <class T> struct IsRef<Ref<T>> : std::true_type {};
+} // namespace detail
+template <class T> inline auto PrintArg(const T& v)
+{
+    if constexpr (detail::IsRef<T>::value) return v.Get();
+    else if constexpr (requires { (const char*)v.c_str(); }) return (const char*)v.c_str();
+    else return v;
+}
 template <class... A> inline void Print(const char* fmt, A... args) { PrintText(fmt, PrintArg(args)...); }
 
 // The Watch slot for `name`, claimed on first use (nullptr once all of them are taken).
@@ -301,6 +314,10 @@ inline cpphookipc::Watch* WatchSlot(const char* name)
         b->watchCount = b->watchCount + 1;
     }
     InterlockedExchange(&b->logLock, 0);
+    static volatile long warned = 0;
+    if (!w && InterlockedExchange(&warned, 1) == 0)
+        PrintText("[Watch(\"%s\"): all %u Watch names are in use, so it isn't shown. Reuse names, or show fewer values.]\n",
+                  name, kMaxWatches);
     return w;
 }
 
@@ -339,7 +356,7 @@ inline uint64_t Original(const char* hookExpr)
 //   static float& speed = SliderFloat("Speed", 0.1f, 10.0f, 1.0f);
 //   static int& weapon = Combo("Weapon", "Pistol\0Rifle\0Shotgun\0");
 //   if (Button("Teleport")) { ... }   // true the frame the user clicks it
-//   Text("Status: active");           // display-only label
+//   Text("Kills: %d", kills);         // a line of text, printf-style; updates in place
 //   Separator();
 //   Header("Movement");               // a heading
 //
@@ -373,6 +390,10 @@ inline cpphookipc::GuiWidget* GuiSlot(const char* label, cpphookipc::GuiType typ
         b->guiCount = b->guiCount + 1;
     }
     InterlockedExchange(&b->logLock, 0);
+    static volatile long warned = 0;
+    if (!w && InterlockedExchange(&warned, 1) == 0)
+        PrintText("[Script GUI: all %u controls are in use, so \"%s\" wasn't added (it keeps a default value). Controls "
+                  "from code you removed only go away when the game restarts.]\n", kMaxGui, label);
     return w;
 }
 
@@ -399,6 +420,7 @@ inline int& SliderInt(const char* label, int mn, int mx, int initial = 0)
     static int fallback = 0;
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiSliderInt);
     if (!w) return fallback;
+    if (mn > mx) std::swap(mn, mx);
     w->imin = mn;
     w->imax = mx;
     if (GuiFirst(w)) w->ival = initial;
@@ -412,6 +434,7 @@ inline float& SliderFloat(const char* label, float mn, float mx, float initial =
     static float fallback = 0;
     cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiSliderFloat);
     if (!w) return fallback;
+    if (mn > mx) std::swap(mn, mx);
     w->fmin = mn;
     w->fmax = mx;
     if (GuiFirst(w)) w->fval = initial;
@@ -429,10 +452,29 @@ inline bool Button(const char* label)
     return false;
 }
 
-inline void Text(const char* label)
+namespace detail
 {
-    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiText);
-    (void)w;
+// Text()'s first argument: the format, plus where in your code the call is (filled in for you).
+struct TextAt
+{
+    const char* fmt;
+    std::source_location at;
+    TextAt(const char* f, std::source_location a = std::source_location::current()) : fmt(f), at(a) {}
+};
+} // namespace detail
+
+// A line of text, printf-style: Text("HP %d / %d", hp, maxHp). Each Text() call in your code is one
+// line that is updated in place, so live values are fine (up to 127 characters).
+template <class... A> inline void Text(detail::TextAt t, A... args)
+{
+    char key[32];
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "##text@%u:%u", (unsigned)t.at.line(), (unsigned)t.at.column());
+    cpphookipc::GuiWidget* w = GuiSlot(key, cpphookipc::kGuiText);
+    if (!w) return;
+    char line[sizeof(w->text)] = {};
+    if constexpr (sizeof...(A) == 0) strncpy_s(line, t.fmt ? t.fmt : "", _TRUNCATE); // no args: "100%" stays as it is
+    else _snprintf_s(line, sizeof(line), _TRUNCATE, t.fmt ? t.fmt : "", PrintArg(args)...);
+    if (strncmp(w->text, line, sizeof(line))) memcpy(w->text, line, sizeof(line));
 }
 
 // Named after where it is in your code, so calling it on every hit reuses the same slot.

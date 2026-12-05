@@ -48,8 +48,19 @@ inline void DrawWidgets(cpphookipc::Block* blk, int idBase)
             if (ImGui::Button(label)) _InterlockedIncrement((volatile long*)&w.clicks); // x90 and the game may both click
             break;
         case kGuiText:
-            ImGui::TextUnformatted(label);
+        {
+            // Text() keys its slot by where it is in the code ("##text@12:5") and keeps the line in text[];
+            // a script built before that used the label itself as the line.
+            if (label[0] == '#' && label[1] == '#')
+            {
+                char line[sizeof(w.text) + 1];
+                memcpy(line, w.text, sizeof(w.text));
+                line[sizeof(w.text)] = 0;
+                ImGui::TextWrapped("%s", line);
+            }
+            else ImGui::TextUnformatted(label);
             break;
+        }
         case kGuiSeparator:
             ImGui::Separator();
             break;

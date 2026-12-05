@@ -25,7 +25,7 @@ Formats like `printf` (it is `_vsnprintf_s` underneath):
 %c            one character            %%          a literal %
 ```
 
-Add `\n` yourself at the end of a line. A `Mem<T>(...)` argument is passed as its value.
+Add `\n` yourself at the end of a line. A `Mem<T>(...)` argument is passed as its value, and a `std::string` as its text, so `Print("%s\n", name)` works with either a `char*` or a `std::string`.
 
 Limits: one `Print` is cut at **2047** characters. Output goes into a 64 KB buffer shared with x90, which empties it every frame; if the game prints faster than that, the rest is dropped and x90 shows `[N bytes of output dropped: printing faster than the window reads]`.
 

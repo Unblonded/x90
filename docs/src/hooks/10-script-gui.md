@@ -32,6 +32,8 @@ removed code   the control stays until the game restarts (it just stops doing an
 limit          48 controls per script; labels up to 47 characters
 ```
 
+If all 48 are in use, a new control isn't added (its function returns a default value) and the output says so once.
+
 ### Example
 ```cpp
 HOOK("game.exe+3000") {                      // Player::Update, every frame
@@ -67,7 +69,7 @@ float& SliderFloat(const char* label, float min, float max, float initial = 0.0f
 Each returns a **reference** to the live value: keep it in a `static` reference and read it whenever you need it, or call the function every time (the lookup is a short string compare per control).
 
 - `Checkbox`: 1 when ticked, 0 when not. Usable directly as a condition.
-- `SliderInt` / `SliderFloat`: the value is clamped into `[min, max]` every call; changing min/max in a rebuild changes the slider (the value is clamped into the new range).
+- `SliderInt` / `SliderFloat`: the value is clamped into `[min, max]` every call; changing min/max in a rebuild changes the slider (the value is clamped into the new range). Min and max given the wrong way round are swapped.
 
 You can also **write** through the reference: the control in the window moves to match.
 
@@ -181,28 +183,31 @@ If `Button` is called from two places, the first one to run after a click gets t
 
 ## Text / Header / Separator
 keywords: text label header heading separator line layout
-summary: Labels, section headings and dividing lines.
+summary: Lines of text (live values too), section headings and dividing lines.
 see: Script GUI overview, Watch(name, value)
 
 ### Syntax
 ```cpp
-void Text(const char* label);
+void Text(const char* format, ...);
 void Header(const char* label);
 void Separator();
 ```
 
 ### Details
-- `Text` shows a fixed line of text.
+- `Text` shows a line of text, formatted like [[Print(format, ...)]]: `Text("Kills: %d", kills)`. With no values after the text it is shown as written, so `Text("100%")` needs no `%%`. Up to 127 characters.
 - `Header` shows a heading with a line (a section title).
-- `Separator` draws a horizontal line. It is named after where it is in your code (line and column), so calling it on every hit reuses one slot.
+- `Separator` draws a horizontal line.
 
-Text and headers are identified by their text, like every control. **Don't put changing values in them**: `Text(buf)` with a different string each time creates a new control each time and runs out of the 48 slots. Show live values with [[Watch(name, value)]] instead.
+`Text` and `Separator` are named after where they are in your code (line and column), not after their text. So each `Text` call in your code is **one line that updates in place**: calling it on every hit with a new value is fine. A `Text` inside a loop is still one line (it shows the last value); write one call per line you want.
+
+Headers are identified by their text, like the other controls: keep their text fixed.
 
 ### Example
 ```cpp
 void OnRun(const char*) {
     Header("Cheats");
     Text("F6 runs this again.");
+    Text("Gold: %d", Mem<int>(Ptr(Module("game.exe") + 0x5F00, 0x40)));
     Checkbox("God mode");
     Checkbox("Infinite ammo");
     Separator();
