@@ -19,10 +19,15 @@ $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS
 $src = @('tests\scanner_test.cpp', 'src\scan\scanner.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp', 'src\code\bpexpr.cpp') |
     ForEach-Object { "`"$(Join-Path $root $_)`"" }
 $bat = Join-Path $out 'build_scanner_x64.bat'
-"@call `"$vcvars`" x64 >nul`r`ncd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:scanner_test.exe /link user32.lib advapi32.lib`r`n" |
+# vcvarsall runs vswhere by name: put its folder on PATH, or it prints "'vswhere.exe' is not recognized".
+"@set `"PATH=$(Split-Path $vswhere);%PATH%`"`r`n@call `"$vcvars`" x64 >nul`r`ncd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:scanner_test.exe /link user32.lib advapi32.lib`r`n" |
     Set-Content -Encoding ascii $bat
-& cmd.exe /c $bat
-if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+# Judge the build by its exit code: with 'Stop', any line on stderr would abort the script here.
+$ErrorActionPreference = 'Continue'
+& cmd.exe /c $bat 2>&1 | ForEach-Object { "$_" }
+$code = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($code -ne 0) { throw 'build failed' }
 
 if (-not $NoRun) {
     & (Join-Path $out 'scanner_test.exe')

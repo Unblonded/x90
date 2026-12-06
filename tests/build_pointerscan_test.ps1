@@ -17,9 +17,14 @@ if (-not (Test-Path $vcvars)) { throw 'vcvarsall.bat not found' }
 
 function Invoke-Cl($arch, $cmd) {
     $bat = Join-Path $out "build_$arch.bat"
-    "@call `"$vcvars`" $arch >nul`r`n$cmd`r`n" | Set-Content -Encoding ascii $bat
-    & cmd.exe /c $bat
-    if ($LASTEXITCODE -ne 0) { throw "build failed ($arch)" }
+    # vcvarsall runs vswhere by name: put its folder on PATH, or it prints "'vswhere.exe' is not recognized".
+    "@set `"PATH=$(Split-Path $vswhere);%PATH%`"`r`n@call `"$vcvars`" $arch >nul`r`n$cmd`r`n" | Set-Content -Encoding ascii $bat
+    # Judge the build by its exit code: with 'Stop', any line on stderr would abort the script here.
+    $ErrorActionPreference = 'Continue'
+    & cmd.exe /c $bat 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0) { throw "build failed ($arch)" }
 }
 
 $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX'
