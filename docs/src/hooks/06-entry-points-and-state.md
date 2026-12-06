@@ -3,41 +3,53 @@ category: Entry points and state
 blurb: The functions x90 calls besides HOOKs, cheat-table scripts, and keeping values across rebuilds.
 ---
 
-## OnRun(args)
-keywords: run f6 button params command arguments worker thread
-summary: Runs once each time you press Run (F6), with the params box as args.
+## main(argc, argv)
+keywords: main run f6 button params command arguments argc argv onrun worker thread
+summary: Runs once each time you press Run (F6), like a program's main; argv holds the words in the params box.
 see: OnEnable() / OnDisable(), Fn<Signature>(address), Script GUI overview
 
 ### Syntax
 ```cpp
-void OnRun(const char* args);
+int main(int argc, char** argv);
+int main();                          // when you don't need the params
+void OnRun(const char* args);        // the older way, still supported
 ```
 
 ### Details
-Optional: leave it out and an empty default is linked in. Use it for one-off actions: give gold, teleport, dump a structure, scan for something.
+Optional: leave it out and Run does nothing. Use it for one-off actions: give gold, teleport, dump a structure, scan for something.
 
-It runs on x90's **worker thread inside the game**, not on a game thread, so it can loop, `Sleep` and wait without freezing the game (unlike a HOOK). The status shows *OnRun running* until it returns, and F6 is refused (*OnRun is still running from last time.*) until then. It needs a loaded build: before the first F5 you get *No build is loaded yet: Compile & Apply first (F5).*
+It works like `main` in a normal program, except that **Run (F6) starts it, not loading the build** (F5 only loads the code and arms the HOOKs). The params box next to Run is the command line: split into words at spaces, `"quoted words"` kept together (`\"` for a quote inside them). `argv[0]` is `"script"`, `argv[1]` the first word, and `argv[argc]` is null:
 
-`args` is the text in the params box (up to 4095 characters). Parse it with the C runtime:
-
-```cpp
-int n = atoi(args);                              // "500"
-float f = strtof(args, nullptr);                 // "1.5"
-uint64_t a = strtoull(args, nullptr, 16);        // "7FF6A1230000"
-int x, y; sscanf_s(args, "%d %d", &x, &y);       // "10 20"
+```text
+params box            argc   argv[1]  argv[2]   argv[3]
+(empty)               1
+gold 500              3      gold     500
+give "Big Sword" 2    4      give     Big Sword  2
 ```
+
+Parse numbers with the C runtime: `atoi(argv[1])`, `strtof(argv[1], nullptr)`, `strtoull(argv[1], nullptr, 16)` for a hex address.
+
+It runs on x90's **worker thread inside the game**, not on a game thread, so it can loop, `Sleep` and wait without freezing the game (unlike a HOOK). The status shows *Running...* until it returns, and F6 is refused until then. It needs a loaded build: before the first F5 you get *No build is loaded yet: Compile & Apply first (F5).*
+
+What it returns shows in the output when it isn't 0: `[main returned 2]`. `std::cout`, `printf` and `puts` print to the output pane, as everywhere in your code.
+
+`OnRun(const char* args)` is the older form: the whole params box as one string. Code that has it still works. With both in the code, Run calls `main` (and the output says so when the build loads).
 
 ### Example
 ```cpp
-void OnRun(const char* args) {
-    int x = 0, y = 0;
-    if (sscanf_s(args, "%d %d", &x, &y) == 2) Print("x=%d y=%d\n", x, y);
-    else Print("type two numbers in the params box\n");
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        Print("usage: x y   (type two numbers in the params box)\n");
+        return 1;
+    }
+    int x = atoi(argv[1]), y = atoi(argv[2]);
+    Print("x=%d y=%d\n", x, y);
+    return 0;
 }
 ```
 
 ### Notes
-A crash in OnRun is caught and reported as `[OnRun stopped: ...]`; the game keeps running. A long-running OnRun keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).
+A crash in main is caught and reported as `[main stopped: ...]`; the game keeps running. `exit()` can't end the game: it just stops main there (`return` is the way out). A long-running main keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).
 
 ## OnEnable() / OnDisable()
 keywords: cheat table enable disable toggle script on off

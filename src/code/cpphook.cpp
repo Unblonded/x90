@@ -921,7 +921,7 @@ bool CppHook::FinishApply(bool& ok, std::string& log, std::vector<uint64_t>& thu
 bool CppHook::StartRun(const std::string& args, std::string& error)
 {
     if (!m_block || !m_block->ready) { error = "No build is loaded yet: Compile & Apply first (F5)."; return false; }
-    if (Running()) { error = "OnRun is still running from last time."; return false; }
+    if (Running()) { error = "The last Run is still going (main hasn't returned yet)."; return false; }
     strncpy_s(m_block->args, args.c_str(), _TRUNCATE);
     m_block->runGen = m_block->runGen + 1;
     return true;

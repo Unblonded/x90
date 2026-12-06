@@ -11,7 +11,7 @@
 
 // Compiles the C++ you type in the "C++ Hooks" window into a DLL, injects it into the target, and
 // bridges to it through a shared-memory block (cpphook_ipc.h). Each HOOK("address") { ... } in the
-// source runs on every hit of that address; OnRun runs when you press Run. Recompiling hot-swaps them.
+// source runs on every hit of that address; main (or OnRun) runs when you press Run. Recompiling hot-swaps them.
 //
 // Building and injecting run on a background thread, so the UI never waits on the compiler.
 class CppHook
@@ -71,7 +71,7 @@ public:
     // should now jump (0 = leave it on its trampoline). `log` is tidy compiler output on failure.
     bool FinishApply(bool& ok, std::string& log, std::vector<uint64_t>& thunks);
 
-    // Asks the loaded build to run OnRun(args). Output arrives through DrainOutput.
+    // Asks the loaded build to run main (argv from `args`) or OnRun(args). Output arrives through DrainOutput.
     bool StartRun(const std::string& args, std::string& error);
     bool Running() const { return m_block && m_block->runAck != m_block->runGen; }
 

@@ -486,6 +486,7 @@ struct Snippet
 const Snippet kSnippets[] = {
     { "hook", "HOOK(\"$0\") {\n    \n}", "HOOK(\"address\") { ... }" },
     { "memhook", "#include \"memhook.h\"\nusing namespace memhook;\n$0", "#include \"memhook.h\" + using namespace" },
+    { "main", "int main(int argc, char** argv)\n{\n    $0\n    return 0;\n}", "int main(int argc, char** argv) { ... }" },
     { "onrun", "void OnRun(const char* args)\n{\n    $0\n}", "void OnRun(const char* args) { ... }" },
     { "onenable", "void OnEnable()\n{\n    $0\n}", "void OnEnable() { ... }" },
     { "ondisable", "void OnDisable()\n{\n    $0\n}", "void OnDisable() { ... }" },

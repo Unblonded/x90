@@ -318,7 +318,7 @@ bool IsType(const std::string& w)
 bool IsApi(const std::string& w)
 {
     static const std::unordered_set<std::string> a = { "HOOK", "ctx", "Mem", "Read", "Write", "Ptr", "Module",
-                                                       "Fn", "Original", "Print", "Watch", "Copy", "OnRun",
+                                                       "Fn", "Original", "Print", "Watch", "Copy", "OnRun", "main",
                                                        "OnEnable", "OnDisable", "memhook", "Keep",
                                                        "Aob", "AobAll", "Rel32" };
     return a.count(w) != 0;
@@ -356,7 +356,8 @@ const std::vector<CodeWord>& CppWords()
             { "AobAll", "AobAll(\"", "AobAll(\"pattern\", module)  every match of a pattern", WordKind::Function },
             { "Rel32", "Rel32(", "Rel32(addr)  where a call / rip-relative offset at addr points", WordKind::Function },
             { "Copy", "Copy(", "Copy(dst, src, n)  copy memory safely", WordKind::Function },
-            { "OnRun", "OnRun", "void OnRun(const char* args)  runs on Run (F6)", WordKind::Function },
+            { "main", "main", "int main(int argc, char** argv)  runs on Run (F6); argv = the params", WordKind::Function },
+            { "OnRun", "OnRun", "void OnRun(const char* args)  the older Run (F6): params as one string", WordKind::Function },
             { "OnEnable", "OnEnable", "void OnEnable()  cheat-table script switched on", WordKind::Function },
             { "OnDisable", "OnDisable", "void OnDisable()  cheat-table script switched off", WordKind::Function },
             { "ctx", "ctx", "the registers at a HOOK (ctx.rax, ctx.Skip() ...)", WordKind::Name },

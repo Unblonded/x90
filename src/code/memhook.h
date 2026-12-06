@@ -11,7 +11,10 @@
 //         ctx.Return(1);             // only on a function's FIRST instruction: return 1 without running it
 //         ctx.Arg<int>(0)            // only on a function's first instruction: its first argument
 //
-//   void OnRun(const char* args)  runs when you press Run (F6), with the params box as `args`.
+//   int main(int argc, char** argv)   runs when you press Run (F6), like a program's main: argv[1]...
+//                                 are the words in the params box (argv[0] is "script"). int main() works too,
+//                                 and a non-zero return value shows in the output.
+//   void OnRun(const char* args)  the older way, still supported: the params box as one string.
 //   void OnEnable() / OnDisable() cheat-table scripts: run when the script is switched on / off.
 //
 // Helpers, usable anywhere:
@@ -734,6 +737,17 @@ struct Registrar
 extern "C" void OnRun(const char* args);
 extern "C" void memhook_DefaultOnRun(const char*) {}
 #pragma comment(linker, "/alternatename:OnRun=memhook_DefaultOnRun")
+// int main(int argc, char** argv) - or int main() - runs on Run (F6) like a program's main. It can't be
+// declared here (main can't be declared twice with different parameters), so it is reached through
+// memhook_UserMain: that name falls back to `main`, and `main` (if the code has none) to memhook_NoMain.
+extern "C" int memhook_UserMain(int argc, char** argv);
+extern "C" __declspec(noinline) int memhook_NoMain(int, char**)
+{
+    static volatile int unique = 0x6D61696E; // a body of its own, so the linker never folds it into another function
+    return unique;
+}
+#pragma comment(linker, "/alternatename:memhook_UserMain=main")
+#pragma comment(linker, "/alternatename:main=memhook_NoMain")
 extern "C" void OnEnable();
 extern "C" void OnDisable();
 extern "C" void memhook_DefaultOnToggle() {}
@@ -1674,11 +1688,52 @@ inline int SiteKind(uint64_t address)
     return base + rf->BeginAddress == address ? 1 : 2;
 }
 
+inline bool HasMain() { return (void*)&memhook_UserMain != (void*)&memhook_NoMain; }
+inline bool HasOnRun() { return (void*)&OnRun != (void*)&memhook_DefaultOnRun; }
+
+// The params box as a command line: argv[0] is "script", then the words, "quoted words" kept together
+// (\" is a quote inside one). Points into `buf`, which it rewrites.
+inline int SplitArgs(char* buf, char** argv, int max)
+{
+    int argc = 0;
+    static char self[] = "script";
+    argv[argc++] = self;
+    char* in = buf;
+    char* out = buf;
+    while (*in && argc < max - 1)
+    {
+        while (*in == ' ' || *in == '\t') in++;
+        if (!*in) break;
+        argv[argc++] = out;
+        bool quoted = false;
+        while (*in && (quoted || (*in != ' ' && *in != '\t')))
+        {
+            if (*in == '\\' && in[1] == '"') { *out++ = '"'; in += 2; }
+            else if (*in == '"') { quoted = !quoted; in++; }
+            else *out++ = *in++;
+        }
+        const bool more = *in != 0;
+        *out++ = 0;
+        if (more) in++;
+    }
+    argv[argc] = nullptr;
+    return argc;
+}
+
 inline void CallRun(void* p)
 {
     const char* args = (const char*)p;
     if (!strcmp(args, "@x90:enable")) OnEnable();
     else if (!strcmp(args, "@x90:disable")) OnDisable();
+    else if (HasMain())
+    {
+        static char buf[cpphookipc::kArgsMax];
+        static char* argv[128];
+        strncpy_s(buf, args, _TRUNCATE);
+        const int argc = SplitArgs(buf, argv, (int)(sizeof(argv) / sizeof(argv[0])));
+        const int code = memhook_UserMain(argc, argv);
+        if (code) Print("[main returned %d]\n", code);
+    }
     else OnRun(args);
 }
 
@@ -1737,6 +1792,7 @@ inline DWORD WINAPI Worker(LPVOID)
         if (!used[h])
             Print("[HOOK(\"%s\") on line %d is not hooked: write its address as a plain string literal.]\n",
                   g_hooks[h].expr, g_hooks[h].line);
+    if (HasMain() && HasOnRun()) Print("[The code has both main and OnRun: Run (F6) calls main, so OnRun never runs.]\n");
     blk->ready = 1;
     CreateThread(nullptr, 0, shield::Watchdog, nullptr, 0, nullptr);
 
@@ -1748,10 +1804,13 @@ inline DWORD WINAPI Worker(LPVOID)
         {
             seen = g;
             // Cheat-table scripts are switched with two reserved commands; anything else is OnRun.
-            const char* which = !strcmp(blk->args, "@x90:enable") ? "OnEnable" : !strcmp(blk->args, "@x90:disable") ? "OnDisable" : "OnRun";
+            const char* which = !strcmp(blk->args, "@x90:enable") ? "OnEnable" : !strcmp(blk->args, "@x90:disable") ? "OnDisable"
+                              : HasMain() ? "main" : "OnRun";
             shield::Guard guard;
             const long trip = shield::RunGuarded(&guard, CallRun, (void*)blk->args, 0);
-            if (trip)
+            if (trip == shield::TripExit && !strcmp(which, "main"))
+                Print("[main called exit(): that would end the game, so it just stops main here. Use return instead.]\n");
+            else if (trip)
             {
                 char why[200];
                 Print("[%s stopped: %s. The game keeps running.]\n", which, shield::Describe(trip, guard.code, why, sizeof(why)));

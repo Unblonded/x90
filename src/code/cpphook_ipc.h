@@ -7,7 +7,7 @@
 // thread it starts in DllMain:
 //   - matches each site's `expr` to the HOOK with the same text, builds a thunk for it into `thunks`,
 //     bumps `loadGen`, sets `ready`,
-//   - polls `runGen`; when the host bumps it, runs OnRun(args) and echoes `runGen` into `runAck`.
+//   - polls `runGen`; when the host bumps it, runs main (or OnRun(args)) and echoes `runGen` into `runAck`.
 // Print() (from a hook on any target thread, or OnRun) appends to `log` under `logLock`; the host
 // drains it every frame, so output shows up live. Watch(name, value) keeps the latest value of each
 // name in `watches`, which the host shows as a live table.
@@ -108,7 +108,7 @@ struct Block
     Site sites[kMaxSites];         // host -> DLL
     volatile uint64_t thunks[kMaxSites];      // DLL: where site i's detour should jump (0 = no matching HOOK)
     volatile int64_t hits[kMaxSites];         // DLL: times each site fired since the last build
-    volatile uint32_t runGen;      // host bumps to request a manual OnRun
+    volatile uint32_t runGen;      // host bumps to request a Run (main / OnRun)
     volatile uint32_t runAck;      // DLL copies runGen here when that run has finished
     volatile long logLock;         // spinlock over logLen/log (0 free, 1 held)
     volatile uint32_t logLen;      // bytes of `log` not yet drained by the host

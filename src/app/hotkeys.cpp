@@ -23,7 +23,7 @@ const std::wstring& HotkeyFile()
 }
 
 enum HotkeyAction { kFreeze, kSetValue, kPatch, kSpeed, kCppRun, kActionCount };
-const char* const kActionNames[] = { "Toggle freeze", "Set value", "Toggle code patch", "Toggle speed", "Run C++ OnRun" };
+const char* const kActionNames[] = { "Toggle freeze", "Set value", "Toggle code patch", "Toggle speed", "Run C++ script (main)" };
 
 bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
@@ -230,7 +230,7 @@ void App::RunHotkey(const Hotkey& h)
         break;
     }
     case kCppRun:
-        Log("Hotkey " + keys + ": running OnRun");
+        Log("Hotkey " + keys + ": running main");
         CppRun();
         break;
     }
@@ -254,7 +254,7 @@ void App::DrawHotkeys()
     {
         Glass::EmptyState(ICON_FLASH, "No hotkeys",
                           "Bind a key to freeze or set an address-list value, toggle a code patch, switch the speedhack "
-                          "or run your script's OnRun.",
+                          "or run your script's main.",
                           nullptr);
         ImGui::End();
         return;
@@ -356,7 +356,7 @@ void App::DrawHotkeys()
             else if (h.action == kSpeed)
                 ImGui::TextDisabled("between 1x and the speed set here");
             else
-                ImGui::TextDisabled("the Scripts window's OnRun, with its arguments");
+                ImGui::TextDisabled("the Scripts window's main, with its params");
 
             ImGui::TableNextColumn();
             if (h.action == kSetValue || h.action == kSpeed)

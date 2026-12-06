@@ -159,12 +159,12 @@ The text is also the HOOK's name: [[Original("address")]] takes exactly the same
 ## Keys and buttons
 keywords: shortcuts f5 f6 f1 ctrl+s insert new highlight tabs window
 summary: What everything in the Scripts window does.
-see: The build pipeline (F5), OnRun(args)
+see: The build pipeline (F5), main(argc, argv)
 
 ### Details
 ```text
 F5 or Ctrl+S   Compile & Apply: hook every HOOK, build, inject, hot-swap
-F6             Run: call OnRun once, with the params box as args
+F6             Run: call main once, with the params box as argv
 F1             this guide
 Insert HOOK    add a HOOK for the address typed next to it (Enter works too)
 New            replace the code with the starter example
@@ -207,4 +207,4 @@ see: How C++ hooks work, Build errors, What the compiler allows, Detours and tra
 If a step fails, nothing from this build is applied: HOOKs that were hooked by this F5 only are unhooked again, and the previous build (if any) keeps running.
 
 ### Notes
-A build with no HOOKs is fine: it still runs `OnRun`, and its `Watch`/GUI work.
+A build with no HOOKs is fine: it still runs `main`, and its `Watch`/GUI work.

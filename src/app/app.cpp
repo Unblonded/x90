@@ -4804,7 +4804,7 @@ std::string App::CppStarter() const
         "#include \"memhook.h\"\n"
         "using namespace memhook;\n"
         "\n"
-        "// F5 compiles and applies, F6 runs OnRun. Guide (F1) lists everything you can use.\n"
+        "// F5 compiles and applies, F6 runs main. Guide (F1) lists everything you can use.\n"
         "// Add a hook: right-click an instruction > Detour this function > Hook with C++ here.\n"
         "\n"
         "// HOOK(\"game.exe+1A2B30\") {\n"
@@ -4812,8 +4812,10 @@ std::string App::CppStarter() const
         "//     ctx.Skip();\n"
         "// }\n"
         "\n"
-        "void OnRun(const char* args) {\n"
-        "    Print(\"Run with: %s\\n\", args);\n"
+        "// argv[1], argv[2], ... are the words in the params box next to Run.\n"
+        "int main(int argc, char** argv) {\n"
+        "    Print(\"Hello from inside the game! %d param(s)\\n\", argc - 1);\n"
+        "    return 0;\n"
         "}\n";
 }
 
@@ -5754,10 +5756,11 @@ void App::DrawCppHooks()
     ImGui::BeginDisabled(!loaded || busy || m_cppRunPending);
     if (ImGui::Button(ICON_PLAY "  Run")) CppRun();
     ImGui::EndDisabled();
-    ImGui::SetItemTooltip("Call OnRun once with the params on the right (F6).");
+    ImGui::SetItemTooltip("Run main once, with the params on the right as argv[1], argv[2], ... (F6).\n"
+                          "Code written with OnRun(args) instead gets them as one string.");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(Px(200));
-    ImGui::InputTextWithHint("##cppargs", "params for OnRun", m_cppRunArgs, sizeof(m_cppRunArgs));
+    ImGui::InputTextWithHint("##cppargs", "params for main", m_cppRunArgs, sizeof(m_cppRunArgs));
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     if (busy)
@@ -5765,7 +5768,7 @@ void App::DrawCppHooks()
         static const char* dots[] = { "", ".", "..", "..." };
         ImGui::TextColored(kColAccent, "%s%s", m_cpp->Stage(), dots[(int)(ImGui::GetTime() * 3) % 4]);
     }
-    else if (m_cppRunPending) ImGui::TextColored(kColAccent, ICON_PLAY "  OnRun running...");
+    else if (m_cppRunPending) ImGui::TextColored(kColAccent, ICON_PLAY "  Running...");
     else if (m_cppErrorLine) ErrorText("Error on line %d", m_cppErrorLine);
     else if (dirty) ImGui::TextColored(kColChanged, ICON_EDIT "  Edited - F5 to apply");
     else if (loaded) ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Build %u live", m_cpp->LoadGen());
@@ -5820,7 +5823,7 @@ void App::DrawCppHooks()
     if (!CppHook::ParseHooks(m_cppSource, decls, parseErr))
         ErrorText("%s", parseErr.c_str());
     else if (decls.empty())
-        ImGui::TextDisabled("No HOOKs yet: type an address above and press Insert HOOK. OnRun works without any.");
+        ImGui::TextDisabled("No HOOKs yet: type an address above and press Insert HOOK. main works without any.");
     for (size_t i = 0; i < decls.size(); i++)
     {
         const CppHook::HookDecl& d = decls[i];

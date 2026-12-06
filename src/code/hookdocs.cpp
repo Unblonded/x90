@@ -74,7 +74,7 @@ std::vector<HookDoc> Build()
     Add(v, G, "Keys and buttons", "shortcuts f5 f6 f1 ctrl+s insert new highlight", "",
         "What everything in the Scripts window does.",
         "  F5 or Ctrl+S   Compile & Apply: hook every HOOK, build, hot-swap\n"
-        "  F6             Run: call OnRun once with the params box as args\n"
+        "  F6             Run: call main once with the params box as argv\n"
         "  F1             this guide\n"
         "  Insert HOOK    add a HOOK for the address typed next to it (Enter works too)\n"
         "  New            replace the code with the starter example\n"
@@ -384,19 +384,23 @@ std::vector<HookDoc> Build()
 
     // ---------------------------------------------------------------- Entry points and state
     const char* E = "Entry points and state";
-    Add(v, E, "OnRun(args)", "run f6 button params command",
-        "void OnRun(const char* args);",
-        "Runs once each time you press Run (F6), with the params box as args.",
-        "Optional. Use it for one-off actions: give gold, teleport, dump a structure. It runs on a worker thread "
-        "inside the game, so it can loop or wait without freezing the game (unlike a HOOK). The status shows "
-        "\"OnRun running\" until it returns.\n\n"
-        "args is the text from the box: parse it with atoi, strtof, strtoull(args, nullptr, 16) or sscanf_s.",
-        "void OnRun(const char* args) {\n"
-        "    int x = 0, y = 0;\n"
-        "    if (sscanf_s(args, \"%d %d\", &x, &y) == 2) Print(\"x=%d y=%d\\n\", x, y);\n"
-        "    else Print(\"type two numbers in the params box\\n\");\n"
+    Add(v, E, "main(argc, argv)", "main run f6 button params command arguments argc argv onrun",
+        "int main(int argc, char** argv);\nint main();\nvoid OnRun(const char* args);   // the older way",
+        "Runs once each time you press Run (F6), like a program's main; argv holds the words in the params box.",
+        "Optional. Use it for one-off actions: give gold, teleport, dump a structure. Run (F6) starts it; "
+        "loading the build (F5) doesn't. It runs on a worker thread inside the game, so it can loop or wait "
+        "without freezing the game (unlike a HOOK). The status shows \"Running...\" until it returns.\n\n"
+        "The params box is split into words at spaces (\"quoted words\" stay together): argv[0] is \"script\", "
+        "argv[1] the first word. Parse numbers with atoi, strtof or strtoull(argv[1], nullptr, 16). A non-zero "
+        "return value shows in the output.\n\n"
+        "OnRun(const char* args) gets the whole box as one string and still works; with both, Run calls main.",
+        "int main(int argc, char** argv) {\n"
+        "    if (argc < 3) { Print(\"type two numbers in the params box\\n\"); return 1; }\n"
+        "    Print(\"x=%d y=%d\\n\", atoi(argv[1]), atoi(argv[2]));\n"
+        "    return 0;\n"
         "}\n",
-        "A crash in OnRun is caught and reported (\"OnRun stopped: ...\"); the game keeps running.");
+        "A crash in main is caught and reported (\"main stopped: ...\"); the game keeps running. exit() can't end "
+        "the game: it just stops main.");
     Add(v, E, "OnEnable() / OnDisable()", "cheat table enable disable toggle script",
         "void OnEnable();\nvoid OnDisable();",
         "Cheat-table C++ scripts: run when the script is switched on / off.",

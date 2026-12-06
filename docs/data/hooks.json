@@ -197,7 +197,7 @@
    "keywords": "shortcuts f5 f6 f1 ctrl+s insert new highlight tabs window",
    "summary": "What everything in the Scripts window does.",
    "syntax": "",
-   "details": "```text\nF5 or Ctrl+S   Compile & Apply: hook every HOOK, build, inject, hot-swap\nF6             Run: call OnRun once, with the params box as args\nF1             this guide\nInsert HOOK    add a HOOK for the address typed next to it (Enter works too)\nNew            replace the code with the starter example\nGuide          this guide\n```\n\nSyntax colouring can be turned off in Settings > Scripts (Colour script source).\n\nUnder the toolbar there is one row per HOOK in the code:\n\n```text\ngreen    hooked and live; the number is its hit count\norange   edited, or not applied yet: press F5\nred      its address can't be resolved (hover for why)\n```\n\nThe **Watch** table appears as soon as your code calls `Watch()`. Right-click a row to copy the value or, for a pointer, open it in the address tools.\n\nThe **output** pane shows the compiler's messages, everything you `Print()`, and x90's own bracketed notes such as `[HOOK(\"...\") stopped: ...]`.\n\n**Tabs**: each tab is its own script with its own DLL, HOOKs, Watch table and Keep store. Two tabs can't hook the same instruction.",
+   "details": "```text\nF5 or Ctrl+S   Compile & Apply: hook every HOOK, build, inject, hot-swap\nF6             Run: call main once, with the params box as argv\nF1             this guide\nInsert HOOK    add a HOOK for the address typed next to it (Enter works too)\nNew            replace the code with the starter example\nGuide          this guide\n```\n\nSyntax colouring can be turned off in Settings > Scripts (Colour script source).\n\nUnder the toolbar there is one row per HOOK in the code:\n\n```text\ngreen    hooked and live; the number is its hit count\norange   edited, or not applied yet: press F5\nred      its address can't be resolved (hover for why)\n```\n\nThe **Watch** table appears as soon as your code calls `Watch()`. Right-click a row to copy the value or, for a pointer, open it in the address tools.\n\nThe **output** pane shows the compiler's messages, everything you `Print()`, and x90's own bracketed notes such as `[HOOK(\"...\") stopped: ...]`.\n\n**Tabs**: each tab is its own script with its own DLL, HOOKs, Watch table and Keep store. Two tabs can't hook the same instruction.",
    "example": "",
    "notes": "The source is saved as you type, to `%APPDATA%\\x90\\hooks.cpp` (and `hooks-N.cpp` for more tabs).",
    "sections": [],
@@ -209,8 +209,8 @@
     },
     {
      "kind": "hooks",
-     "id": "onrun-args",
-     "title": "OnRun(args)"
+     "id": "main-argc-argv",
+     "title": "main(argc, argv)"
     }
    ]
   },
@@ -223,7 +223,7 @@
    "syntax": "",
    "details": "1. **Parse.** x90 scans the source text (skipping comments and other strings) for `HOOK(\"...\")`. Each must be a plain string literal followed by `)`. At most 16 per script, no duplicates, each under 512 characters.\n2. **Resolve.** Each address expression is evaluated; `aob:` patterns are searched for (and must match exactly once).\n3. **Hook.** Each address that isn't hooked yet gets a detour: a code cave near it holding a 16-byte dispatch jump, the instructions the detour displaced (relocated), and a jump back. Until the new DLL is ready the dispatch points straight at those displaced instructions, so the game runs normally.\n4. **Compile.** The source is written next to fresh copies of `memhook.h` and `cpphook_ipc.h` and built with\n   `cl /nologo /LD /std:c++20 /EHsc /O1 /MT /W3 /I. /DMEMHOOK_CHANNEL=n user_N.cpp /link /INCREMENTAL:NO ... /ENTRY:memhook_Entry`.\n5. **Inject.** The DLL is loaded into the game. Its entry point starts the C runtime under the crash guard, then a worker thread opens the shared block, matches each published site to the HOOK with the same text, and builds one thunk per HOOK.\n6. **Switch.** x90 writes each thunk's address into its cave's dispatch slot. From the next hit on, the new build runs. The previous build sees that a newer one has claimed the block and retires.\n\nIf a step fails, nothing from this build is applied: HOOKs that were hooked by this F5 only are unhooked again, and the previous build (if any) keeps running.",
    "example": "",
-   "notes": "A build with no HOOKs is fine: it still runs `OnRun`, and its `Watch`/GUI work.",
+   "notes": "A build with no HOOKs is fine: it still runs `main`, and its `Watch`/GUI work.",
    "sections": [],
    "see": [
     {
@@ -853,15 +853,15 @@
    ]
   },
   {
-   "id": "onrun-args",
-   "title": "OnRun(args)",
+   "id": "main-argc-argv",
+   "title": "main(argc, argv)",
    "category": "Entry points and state",
-   "keywords": "run f6 button params command arguments worker thread",
-   "summary": "Runs once each time you press Run (F6), with the params box as args.",
-   "syntax": "void OnRun(const char* args);",
-   "details": "Optional: leave it out and an empty default is linked in. Use it for one-off actions: give gold, teleport, dump a structure, scan for something.\n\nIt runs on x90's **worker thread inside the game**, not on a game thread, so it can loop, `Sleep` and wait without freezing the game (unlike a HOOK). The status shows *OnRun running* until it returns, and F6 is refused (*OnRun is still running from last time.*) until then. It needs a loaded build: before the first F5 you get *No build is loaded yet: Compile & Apply first (F5).*\n\n`args` is the text in the params box (up to 4095 characters). Parse it with the C runtime:\n\n```cpp\nint n = atoi(args);                              // \"500\"\nfloat f = strtof(args, nullptr);                 // \"1.5\"\nuint64_t a = strtoull(args, nullptr, 16);        // \"7FF6A1230000\"\nint x, y; sscanf_s(args, \"%d %d\", &x, &y);       // \"10 20\"\n```",
-   "example": "void OnRun(const char* args) {\n    int x = 0, y = 0;\n    if (sscanf_s(args, \"%d %d\", &x, &y) == 2) Print(\"x=%d y=%d\\n\", x, y);\n    else Print(\"type two numbers in the params box\\n\");\n}",
-   "notes": "A crash in OnRun is caught and reported as `[OnRun stopped: ...]`; the game keeps running. A long-running OnRun keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).",
+   "keywords": "main run f6 button params command arguments argc argv onrun worker thread",
+   "summary": "Runs once each time you press Run (F6), like a program's main; argv holds the words in the params box.",
+   "syntax": "int main(int argc, char** argv);\nint main();                          // when you don't need the params\nvoid OnRun(const char* args);        // the older way, still supported",
+   "details": "Optional: leave it out and Run does nothing. Use it for one-off actions: give gold, teleport, dump a structure, scan for something.\n\nIt works like `main` in a normal program, except that **Run (F6) starts it, not loading the build** (F5 only loads the code and arms the HOOKs). The params box next to Run is the command line: split into words at spaces, `\"quoted words\"` kept together (`\\\"` for a quote inside them). `argv[0]` is `\"script\"`, `argv[1]` the first word, and `argv[argc]` is null:\n\n```text\nparams box            argc   argv[1]  argv[2]   argv[3]\n(empty)               1\ngold 500              3      gold     500\ngive \"Big Sword\" 2    4      give     Big Sword  2\n```\n\nParse numbers with the C runtime: `atoi(argv[1])`, `strtof(argv[1], nullptr)`, `strtoull(argv[1], nullptr, 16)` for a hex address.\n\nIt runs on x90's **worker thread inside the game**, not on a game thread, so it can loop, `Sleep` and wait without freezing the game (unlike a HOOK). The status shows *Running...* until it returns, and F6 is refused until then. It needs a loaded build: before the first F5 you get *No build is loaded yet: Compile & Apply first (F5).*\n\nWhat it returns shows in the output when it isn't 0: `[main returned 2]`. `std::cout`, `printf` and `puts` print to the output pane, as everywhere in your code.\n\n`OnRun(const char* args)` is the older form: the whole params box as one string. Code that has it still works. With both in the code, Run calls `main` (and the output says so when the build loads).",
+   "example": "int main(int argc, char** argv) {\n    if (argc < 3) {\n        Print(\"usage: x y   (type two numbers in the params box)\\n\");\n        return 1;\n    }\n    int x = atoi(argv[1]), y = atoi(argv[2]);\n    Print(\"x=%d y=%d\\n\", x, y);\n    return 0;\n}",
+   "notes": "A crash in main is caught and reported as `[main stopped: ...]`; the game keeps running. `exit()` can't end the game: it just stops main there (`return` is the way out). A long-running main keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).",
    "sections": [],
    "see": [
     {
@@ -1667,7 +1667,7 @@
    "keywords": "api summary cheat sheet all functions list header reference",
    "summary": "Every name memhook.h gives you, on one page.",
    "syntax": "",
-   "details": "```text\nHOOK(\"addr\") { ... }               run code before an instruction; ctx = the registers\nctx.rax..r15, rsp(ro), rflags      general registers and flags\nctx.xmm[n].f / .d / .fs / .ds      SSE registers\nctx.Skip()                         don't run the hooked instruction\nctx.Return() / Return(v)           return from the function (first instruction only)\nctx.Arg<T>(i)                      argument i (first instruction only)\n\nMem<T>(a)                          memory as a variable: = += -= ++ ...\nRead<T>(a) / Write<T>(a, v)        safe read / write (0 / false when bad)\nPtr(base, o1, o2, ...)             follow a pointer chain\nModule(\"name\")                     a module's base (0 if not loaded)\nAob(pat, mod) / AobAll(...)        byte-pattern search\nRel32(a)                           a + 4 + [int32 at a]\nFn<Sig>(a)(args...)                call a game function\nOriginal(\"hook text\")              the hooked function's trampoline\n\nPrint(fmt, ...)                    text in the output pane\nWatch(name, v)                     a live value in the Watch table\nKeep<T>(name, init)                a variable that survives rebuilds\n\nCheckbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit\nButton / Text / Header / Separator Script GUI controls\n\nvoid OnRun(const char* args)       F6\nvoid OnEnable() / OnDisable()      cheat-table scripts switched on / off\n```",
+   "details": "```text\nHOOK(\"addr\") { ... }               run code before an instruction; ctx = the registers\nctx.rax..r15, rsp(ro), rflags      general registers and flags\nctx.xmm[n].f / .d / .fs / .ds      SSE registers\nctx.Skip()                         don't run the hooked instruction\nctx.Return() / Return(v)           return from the function (first instruction only)\nctx.Arg<T>(i)                      argument i (first instruction only)\n\nMem<T>(a)                          memory as a variable: = += -= ++ ...\nRead<T>(a) / Write<T>(a, v)        safe read / write (0 / false when bad)\nPtr(base, o1, o2, ...)             follow a pointer chain\nModule(\"name\")                     a module's base (0 if not loaded)\nAob(pat, mod) / AobAll(...)        byte-pattern search\nRel32(a)                           a + 4 + [int32 at a]\nFn<Sig>(a)(args...)                call a game function\nOriginal(\"hook text\")              the hooked function's trampoline\n\nPrint(fmt, ...)                    text in the output pane\nWatch(name, v)                     a live value in the Watch table\nKeep<T>(name, init)                a variable that survives rebuilds\n\nCheckbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit\nButton / Text / Header / Separator Script GUI controls\n\nint main(int argc, char** argv)    F6 (or the older void OnRun(const char* args))\nvoid OnEnable() / OnDisable()      cheat-table scripts switched on / off\n```",
    "example": "",
    "notes": "",
    "sections": [],
@@ -2007,5 +2007,5 @@
    ]
   }
  ],
- "version": 8
+ "version": 9
 }

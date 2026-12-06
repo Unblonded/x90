@@ -154,6 +154,6 @@ Keep<T>(name, init)                a variable that survives rebuilds
 Checkbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit
 Button / Text / Header / Separator Script GUI controls
 
-void OnRun(const char* args)       F6
+int main(int argc, char** argv)    F6 (or the older void OnRun(const char* args))
 void OnEnable() / OnDisable()      cheat-table scripts switched on / off
 ```
