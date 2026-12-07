@@ -2,7 +2,7 @@
 #include "core/target.h"
 
 #include <dbghelp.h>
-#include <winhttp.h>
+#include <netcpp/http.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -10,7 +10,6 @@
 #include <cwctype>
 
 #pragma comment(lib, "dbghelp.lib")
-#pragma comment(lib, "winhttp.lib")
 
 namespace
 {
@@ -173,48 +172,34 @@ bool ExportAddress(HANDLE process, uint64_t base, const std::string& name, uint6
 }
 
 // GET https://msdl.microsoft.com/download/symbols/<file>/<key>/<file> into `dest`.
+// The server answers with a redirect to its storage, which netcpp follows.
 bool HttpDownload(const std::wstring& path, const std::wstring& dest, const std::atomic<bool>& stop)
 {
+    std::string url = "https://msdl.microsoft.com";
+    for (wchar_t ch : path) url += (char)ch; // the path is ASCII: a PDB name and a hex key
+    const std::wstring part = dest + L".part";
+    HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
     bool ok = false;
-    HINTERNET s = WinHttpOpen(L"x90-symbols/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s) return false;
-    WinHttpSetTimeouts(s, 10000, 10000, 15000, 30000);
-    HINTERNET c = WinHttpConnect(s, L"msdl.microsoft.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                         WINHTTP_FLAG_SECURE)
-                    : nullptr;
-    if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(r, nullptr))
+    netcpp::http::Options opt;
+    // Bytes go straight to the file; returning false (stop, or a failed write) aborts the transfer.
+    opt.on_data = [&](const char* data, size_t n) {
+        DWORD wrote = 0;
+        return !stop && WriteFile(f, data, (DWORD)n, &wrote, nullptr) && wrote == n;
+    };
+    opt.on_progress = [&](uint64_t, uint64_t, uint64_t, uint64_t) { return !stop.load(); }; // also runs while stalled
+    try
     {
-        DWORD status = 0, len = sizeof(status);
-        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
-                            &len, WINHTTP_NO_HEADER_INDEX);
-        if (status == 200)
-        {
-            const std::wstring part = dest + L".part";
-            HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (f != INVALID_HANDLE_VALUE)
-            {
-                std::vector<char> buf(64 * 1024);
-                ok = true;
-                for (;;)
-                {
-                    DWORD got = 0;
-                    if (stop || !WinHttpReadData(r, buf.data(), (DWORD)buf.size(), &got)) { ok = false; break; }
-                    if (!got) break;
-                    DWORD wrote = 0;
-                    if (!WriteFile(f, buf.data(), got, &wrote, nullptr) || wrote != got) { ok = false; break; }
-                }
-                CloseHandle(f);
-                if (ok) ok = MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-                if (!ok) DeleteFileW(part.c_str());
-            }
-        }
+        auto api = netcpp::http::client()->user_agent("x90-symbols/1.0")->connect_timeout(std::chrono::seconds(10));
+        ok = api->get(url, {}, opt).status == 200;
     }
-    if (r) WinHttpCloseHandle(r);
-    if (c) WinHttpCloseHandle(c);
-    WinHttpCloseHandle(s);
+    catch (const std::exception&) // netcpp::Error: no connection, timed out, or aborted above
+    {
+        ok = false;
+    }
+    CloseHandle(f);
+    if (ok) ok = MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(part.c_str());
     return ok;
 }
 } // namespace

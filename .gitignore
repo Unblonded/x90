@@ -24,3 +24,7 @@ Release/
 
 # Stray compiler output
 *.obj
+
+# netcpp's prebuilt static libcurl (see third_party/netcpp/build_libcurl.ps1), not build output
+!third_party/netcpp/curl/lib/Release/
+!third_party/netcpp/curl/lib/Debug/

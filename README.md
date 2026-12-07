@@ -26,6 +26,9 @@ msbuild x90.sln /p:Configuration=Release /p:Platform=x64 /m
 ```
 
 Dear ImGui v1.91.9-docking is vendored in `third_party/imgui`, and Zydis v4.1.1 (with Zycore) in `third_party/zydis`.
+Network code uses [netc++](https://github.com/Unblonded/netcpp) v1.0.0, vendored in `third_party/netcpp` and compiled into x90.
+Its libcurl 8.11.1 (Schannel TLS) is linked statically, so x90 stays a single .exe. The prebuilt `libcurl.lib` files are
+committed; `third_party/netcpp/build_libcurl.ps1` rebuilds them.
 
 ## Features
 

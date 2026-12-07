@@ -46,12 +46,13 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)third_party\imgui;$(ProjectDir)third_party\imgui\backends;$(ProjectDir)third_party\zydis\include;$(ProjectDir)third_party\zydis\src;$(ProjectDir)third_party\zydis\dependencies\zycore\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;ZYDIS_STATIC_BUILD;ZYCORE_STATIC_BUILD;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)third_party\imgui;$(ProjectDir)third_party\imgui\backends;$(ProjectDir)third_party\zydis\include;$(ProjectDir)third_party\zydis\src;$(ProjectDir)third_party\zydis\dependencies\zycore\include;$(ProjectDir)third_party\netcpp\include;$(ProjectDir)third_party\netcpp\curl\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;ZYDIS_STATIC_BUILD;ZYCORE_STATIC_BUILD;CURL_STATICLIB;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;comdlg32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <!-- netcpp's libcurl is linked statically (third_party\netcpp\build_libcurl.ps1), so x90 stays one .exe. -->
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;comdlg32.lib;$(ProjectDir)third_party\netcpp\curl\lib\$(Configuration)\libcurl.lib;ws2_32.lib;iphlpapi.lib;crypt32.lib;secur32.lib;bcrypt.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
       <!-- res\app.rc embeds veh_agent.dll and unity_agent.dll from the output folder (built first via the ProjectReference below). -->
@@ -163,6 +164,15 @@
     <ClCompile Include="third_party\imgui\imgui_demo.cpp" />
     <ClCompile Include="third_party\imgui\imgui_draw.cpp" />
     <ClCompile Include="third_party\imgui\imgui_tables.cpp" />
+    <ClCompile Include="third_party\netcpp\src\platform.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\encoding.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\url.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\sockets.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\tls.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\dns.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\http.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\websocket.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\utils.cpp"><ObjectFileName>$(IntDir)netcpp\</ObjectFileName></ClCompile>
     <ClCompile Include="third_party\imgui\imgui_widgets.cpp" />
     <ClCompile Include="third_party\imgui\backends\imgui_impl_dx11.cpp" />
     <ClCompile Include="third_party\imgui\backends\imgui_impl_win32.cpp" />

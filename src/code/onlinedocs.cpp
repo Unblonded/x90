@@ -6,7 +6,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
-#include <winhttp.h>
+#include <netcpp/http.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -17,7 +17,6 @@
 #include <sstream>
 #include <thread>
 
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
 
 namespace
@@ -250,12 +249,6 @@ bool WriteFileAtomic(const std::wstring& path, const std::string& data)
     return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
-struct Handle
-{
-    HINTERNET h = nullptr;
-    ~Handle() { if (h) WinHttpCloseHandle(h); }
-};
-
 // The site's address: kSite, or X90_DOCS_URL (e.g. http://localhost:8790/ to try docs before publishing).
 std::wstring SiteW()
 {
@@ -271,53 +264,47 @@ std::wstring SiteW()
 
 bool HttpGet(const std::wstring& file, std::string& out, std::string& err)
 {
-    const std::wstring url = SiteW() + L"data/" + file;
-    URL_COMPONENTS uc = { sizeof(uc) };
-    wchar_t host[256] = {}, path[1024] = {};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 1024;
-    uc.dwExtraInfoLength = (DWORD)-1;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { err = "the docs address is not valid"; return false; }
-    const std::wstring fullPath = std::wstring(path) + (uc.lpszExtraInfo ? std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength) : L"");
-    const bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
-    Handle s, c, r;
-    s.h = WinHttpOpen(L"x90-docs/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s.h) // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY needs Windows 8.1+
-        s.h = WinHttpOpen(L"x90-docs/1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s.h) { err = "WinHTTP is not available"; return false; }
-    WinHttpSetTimeouts(s.h, 6000, 6000, 10000, 20000);
-    c.h = WinHttpConnect(s.h, host, uc.nPort, 0);
-    if (c.h) r.h = WinHttpOpenRequest(c.h, L"GET", fullPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-    if (!r.h) { err = "couldn't open a connection"; return false; }
-    const wchar_t* hdr = L"Cache-Control: no-cache\r\n";
-    if (!WinHttpSendRequest(r.h, hdr, (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(r.h, nullptr))
-    {
-        err = "no internet connection (or the site is unreachable)";
-        return false;
-    }
-    DWORD code = 0, len = sizeof(code);
-    WinHttpQueryHeaders(r.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX);
-    if (code != 200)
-    {
-        err = "the site answered HTTP " + std::to_string(code);
-        return false;
-    }
+    const std::wstring wurl = SiteW() + L"data/" + file;
+    std::string url(WideCharToMultiByte(CP_UTF8, 0, wurl.c_str(), (int)wurl.size(), nullptr, 0, nullptr, nullptr), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wurl.c_str(), (int)wurl.size(), url.data(), (int)url.size(), nullptr, nullptr);
+
     out.clear();
-    for (;;)
+    bool tooLarge = false;
+    netcpp::http::Options opt;
+    opt.headers.set("Cache-Control", "no-cache");
+    opt.on_data = [&](const char* data, size_t n) {
+        if (out.size() + n > kMaxFile) { tooLarge = true; return false; }
+        out.append(data, n);
+        return true;
+    };
+    try
     {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(r.h, &avail)) { err = "the download was cut off"; return false; }
-        if (!avail) break;
-        const size_t at = out.size();
-        if (at + avail > kMaxFile) { err = "the file is too large"; return false; }
-        out.resize(at + avail);
-        DWORD got = 0;
-        if (!WinHttpReadData(r.h, out.data() + at, avail, &got)) { err = "the download was cut off"; return false; }
-        out.resize(at + got);
+        auto api = netcpp::http::client()->user_agent("x90-docs/1")->connect_timeout(std::chrono::seconds(6))->timeout(std::chrono::seconds(60));
+        const netcpp::http::Response res = api->get(url, {}, opt);
+        if (res.status != 200)
+        {
+            err = "the site answered HTTP " + std::to_string(res.status);
+            return false;
+        }
+        return true;
     }
-    return true;
+    catch (const netcpp::Error& e)
+    {
+        switch (e.kind())
+        {
+        case netcpp::ErrorKind::InvalidArgument: err = "the docs address is not valid"; break;
+        case netcpp::ErrorKind::Aborted: err = tooLarge ? "the file is too large" : "the download was cut off"; break;
+        case netcpp::ErrorKind::Timeout: err = "the site took too long to answer"; break;
+        case netcpp::ErrorKind::Tls: err = std::string("a secure connection failed: ") + e.what(); break;
+        default: err = "no internet connection (or the site is unreachable)"; break;
+        }
+        return false;
+    }
+    catch (const std::exception& e)
+    {
+        err = e.what();
+        return false;
+    }
 }
 
 // ------------------------------------------------------------------------------------- JSON -> docs

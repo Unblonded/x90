@@ -19,6 +19,9 @@
     <Filter Include="src\ui">
       <UniqueIdentifier>{8091A2B3-C4D5-46E7-F809-1A2B3C4D5E6F}</UniqueIdentifier>
     </Filter>
+    <Filter Include="netcpp">
+      <UniqueIdentifier>{6b1f2c7e-3d4a-4e8b-9c5d-0a1b2c3d4e5f}</UniqueIdentifier>
+    </Filter>
     <Filter Include="imgui">
       <UniqueIdentifier>{2A3B4C5D-6E7F-4081-92A3-B4C5D6E7F809}</UniqueIdentifier>
     </Filter>
@@ -61,6 +64,15 @@
     <ClCompile Include="third_party\imgui\imgui_demo.cpp"><Filter>imgui</Filter></ClCompile>
     <ClCompile Include="third_party\imgui\imgui_draw.cpp"><Filter>imgui</Filter></ClCompile>
     <ClCompile Include="third_party\imgui\imgui_tables.cpp"><Filter>imgui</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\platform.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\encoding.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\url.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\sockets.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\tls.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\dns.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\http.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\websocket.cpp"><Filter>netcpp</Filter></ClCompile>
+    <ClCompile Include="third_party\netcpp\src\utils.cpp"><Filter>netcpp</Filter></ClCompile>
     <ClCompile Include="third_party\imgui\imgui_widgets.cpp"><Filter>imgui</Filter></ClCompile>
     <ClCompile Include="third_party\imgui\backends\imgui_impl_dx11.cpp"><Filter>imgui</Filter></ClCompile>
     <ClCompile Include="third_party\imgui\backends\imgui_impl_win32.cpp"><Filter>imgui</Filter></ClCompile>
