@@ -4,15 +4,28 @@
 #include "app/app.h"
 #include "app/app_ui.h"
 #include "ui/ui.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 
 using namespace netipc;
 
 namespace
 {
+// Direction colours: warm for what the program sends, cool for what it receives, green for TLS.
+const ImVec4 kColSend(0.93f, 0.68f, 0.56f, 1.0f);
+const ImVec4 kColRecv(0.60f, 0.76f, 0.94f, 1.0f);
+const ImVec4 kColTls = kColOk;
+
+ImVec4 Alpha(ImVec4 c, float a)
+{
+    c.w = a;
+    return c;
+}
+
 std::string Lower(std::string s)
 {
     for (char& c : s) c = (char)tolower((unsigned char)c);
@@ -50,8 +63,21 @@ std::string SizeText(uint64_t n)
     char buf[32];
     if (n < 10000) snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)n);
     else if (n < 10000000) snprintf(buf, sizeof(buf), "%.1f KB", n / 1024.0);
-    else snprintf(buf, sizeof(buf), "%.1f MB", n / 1048576.0);
+    else if (n < 10000000000ull) snprintf(buf, sizeof(buf), "%.1f MB", n / 1048576.0);
+    else snprintf(buf, sizeof(buf), "%.2f GB", n / 1073741824.0);
     return buf;
+}
+
+std::string RateText(float bytesPerSec)
+{
+    return SizeText((uint64_t)bytesPerSec) + "/s";
+}
+
+std::string Thousands(uint64_t n)
+{
+    std::string s = std::to_string(n);
+    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert((size_t)i, ",");
+    return s;
 }
 
 // The HTTP Host header in `d` ("example.com", port dropped), "" if none.
@@ -67,42 +93,196 @@ std::string HttpHost(const std::string& d)
     return d.substr(at, end - at);
 }
 
-// Hex dump: offset, 16 bytes, their characters.
+// A small rounded tag in `col` (tinted fill, coloured text) on the current line; it takes the
+// text's height so it sits in table rows without making them taller.
+void Pill(const char* text, const ImVec4& col)
+{
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    const float padX = Px(6), padY = Px(1.5f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(p.x, p.y - padY), ImVec2(p.x + ts.x + padX * 2, p.y + ts.y + padY), ImGui::GetColorU32(Alpha(col, 0.13f)),
+                      ts.y);
+    dl->AddText(ImVec2(p.x + padX, p.y), ImGui::GetColorU32(col), text);
+    ImGui::Dummy(ImVec2(ts.x + padX * 2, ts.y));
+}
+
+// A panel-like card behind a group of widgets: BeginCard / EndCard around them.
+void BeginCard(const char* id, float height)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1, 1, 1, 0.035f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.07f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(8));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(12), Px(8)));
+    ImGui::BeginChild(id, ImVec2(-FLT_MIN, height), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+}
+
+void EndCard()
+{
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+// A stat tile: small caption, big value, a dimmer line under it. `spark` (n values, oldest first)
+// draws a throughput line along the bottom.
+void StatTile(const char* id, float width, float height, const char* caption, const std::string& value, const ImVec4& valueCol,
+              const std::string& sub, const float* sparkA = nullptr, const float* sparkB = nullptr, int n = 0, int start = 0)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1, 1, 1, 0.035f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.07f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(8));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(12), Px(7)));
+    ImGui::BeginChild(id, ImVec2(width, height), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+    bool any = false;
+    for (int i = 0; i < n && sparkA; i++) any |= sparkA[i] > 0.f || (sparkB && sparkB[i] > 0.f);
+    if (n > 1 && sparkA && any)
+    {
+        // Both series share one scale, so sent and received compare at a glance.
+        float top = 1.f;
+        for (int i = 0; i < n; i++) top = std::max({ top, sparkA[i], sparkB ? sparkB[i] : 0.f });
+        const float x0 = wp.x + ws.x * 0.42f, x1 = wp.x + ws.x - Px(8), y1 = wp.y + ws.y - Px(8), h = ws.y * 0.55f;
+        auto line = [&](const float* v, const ImVec4& c) {
+            ImVec2 pts[64];
+            const int m = std::min(n, 64);
+            for (int i = 0; i < m; i++)
+            {
+                const float val = v[(start + i) % n];
+                pts[i] = ImVec2(x0 + (x1 - x0) * i / (m - 1), y1 - h * (val / top));
+            }
+            // Soft fill under the line, then the line itself.
+            for (int i = 0; i + 1 < m; i++)
+                dl->AddQuadFilled(pts[i], pts[i + 1], ImVec2(pts[i + 1].x, y1), ImVec2(pts[i].x, y1), ImGui::GetColorU32(Alpha(c, 0.07f)));
+            dl->AddPolyline(pts, m, ImGui::GetColorU32(Alpha(c, 0.85f)), ImDrawFlags_None, Px(1.5f));
+        };
+        if (sparkB) line(sparkB, kColRecv);
+        line(sparkA, kColSend);
+    }
+    ImGui::TextDisabled("%s", caption);
+    ImFont* big = Glass::GetFonts().title;
+    if (big) ImGui::PushFont(big);
+    ImGui::TextColored(valueCol, "%s", value.c_str());
+    if (big) ImGui::PopFont();
+    if (!sub.empty()) ImGui::TextDisabled("%s", sub.c_str());
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+// Hex dump: offset, 16 bytes, their characters. Zero bytes are dimmed and printable ones brightened,
+// so text and structure stand out; hovering a byte lights it in both columns.
 void HexDump(const char* id, const std::string& d, float height, ImFont* mono)
 {
-    if (!ImGui::BeginChild(id, ImVec2(-FLT_MIN, height), ImGuiChildFlags_Borders)) { ImGui::EndChild(); return; }
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0.18f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.06f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(6));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(10), Px(6)));
+    const bool open = ImGui::BeginChild(id, ImVec2(-FLT_MIN, height), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    if (!open)
+    {
+        ImGui::EndChild();
+        return;
+    }
+    if (d.empty())
+    {
+        ImGui::TextDisabled("No bytes.");
+        ImGui::EndChild();
+        return;
+    }
     if (mono) ImGui::PushFont(mono);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cw = ImGui::CalcTextSize("0").x, lh = ImGui::GetTextLineHeightWithSpacing();
+    const float hexX = cw * 10, asciiX = hexX + cw * (16 * 3 + 2);
+    const ImU32 colOff = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const ImU32 colZero = ImGui::GetColorU32(Alpha(ImGui::GetStyleColorVec4(ImGuiCol_Text), 0.28f));
+    const ImU32 colByte = ImGui::GetColorU32(Alpha(ImGui::GetStyleColorVec4(ImGuiCol_Text), 0.72f));
+    const ImU32 colText = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImU32 colHot = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.14f));
+    static const char* hx = "0123456789ABCDEF";
+
+    // The byte under the mouse, from last frame's layout (same rows this frame).
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool hoverWin = ImGui::IsWindowHovered();
+    int64_t hot = -1;
+
     ImGuiListClipper clip;
-    clip.Begin((int)((d.size() + 15) / 16));
-    char line[128];
+    clip.Begin((int)((d.size() + 15) / 16), lh);
     while (clip.Step())
         for (int row = clip.DisplayStart; row < clip.DisplayEnd; row++)
         {
+            const ImVec2 p = ImGui::GetCursorScreenPos();
             const size_t at = (size_t)row * 16;
-            int n = snprintf(line, sizeof(line), "%08zX  ", at);
-            for (size_t i = 0; i < 16; i++)
-            {
-                if (at + i < d.size()) n += snprintf(line + n, sizeof(line) - n, "%02X ", (unsigned char)d[at + i]);
-                else n += snprintf(line + n, sizeof(line) - n, "   ");
-                if (i == 7) line[n++] = ' ';
-            }
-            line[n++] = ' ';
+            char off[16];
+            snprintf(off, sizeof(off), "%08zX", at);
+            dl->AddText(p, colOff, off);
             for (size_t i = 0; i < 16 && at + i < d.size(); i++)
             {
                 const unsigned char c = (unsigned char)d[at + i];
-                line[n++] = (c >= 32 && c < 127) ? (char)c : '.';
+                const float bx = p.x + hexX + cw * (i * 3 + (i >= 8 ? 1 : 0));
+                const float ax = p.x + asciiX + cw * i;
+                if (hoverWin && mouse.y >= p.y && mouse.y < p.y + lh &&
+                    ((mouse.x >= bx - cw * 0.5f && mouse.x < bx + cw * 2.5f) || (mouse.x >= ax && mouse.x < ax + cw)))
+                    hot = (int64_t)(at + i);
+                if (hot == (int64_t)(at + i))
+                {
+                    dl->AddRectFilled(ImVec2(bx - cw * 0.3f, p.y), ImVec2(bx + cw * 2.3f, p.y + lh - Px(2)), colHot, Px(3));
+                    dl->AddRectFilled(ImVec2(ax, p.y), ImVec2(ax + cw, p.y + lh - Px(2)), colHot, Px(2));
+                }
+                const bool printable = c >= 32 && c < 127;
+                const ImU32 col = c == 0 ? colZero : printable ? colText : colByte;
+                const char pair[3] = { hx[c >> 4], hx[c & 15], 0 };
+                dl->AddText(ImVec2(bx, p.y), col, pair);
+                const char ch[2] = { printable ? (char)c : '.', 0 };
+                dl->AddText(ImVec2(ax, p.y), printable ? colText : colZero, ch);
             }
-            line[n] = 0;
-            ImGui::TextUnformatted(line);
+            ImGui::Dummy(ImVec2(asciiX + cw * 16, lh));
         }
     if (mono) ImGui::PopFont();
+    if (hot >= 0)
+    {
+        const unsigned char c = (unsigned char)d[(size_t)hot];
+        if (c >= 32 && c < 127) ImGui::SetTooltip("Offset %lld (0x%llX)\n0x%02X = %u = '%c'", (long long)hot, (unsigned long long)hot, c, c, (char)c);
+        else ImGui::SetTooltip("Offset %lld (0x%llX)\n0x%02X = %u", (long long)hot, (unsigned long long)hot, c, c);
+    }
     ImGui::EndChild();
+}
+
+// A row of the packet table's "direction" column: arrow pill, coloured by direction.
+void DirectionPill(const NetPacket& p)
+{
+    if (p.kind == kConnect) Pill(ICON_LINK " open", ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    else if (p.kind == kClose) Pill(ICON_STOP " close", ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    else if (p.kind == kSend) Pill(ICON_ARROW_UP " out", kColSend);
+    else Pill(ICON_ARROW_DOWN " in", kColRecv);
 }
 } // namespace
 
 // Every frame: follow the agent, push the settings, pick up new packets.
 void App::TickPackets()
 {
+    // Throughput samples for the header's sparkline, every half second.
+    const uint64_t now = GetTickCount64();
+    if (now - m_netRateTick >= 500)
+    {
+        const NetSniffer::Totals& t = m_net.GetTotals();
+        const float secs = m_netRateTick ? (now - m_netRateTick) / 1000.f : 0.5f;
+        // After a Clear the totals start again: a drop is not negative traffic.
+        const uint64_t ds = t.sent >= m_netRateLastSent ? t.sent - m_netRateLastSent : 0;
+        const uint64_t dr = t.recvd >= m_netRateLastRecv ? t.recvd - m_netRateLastRecv : 0;
+        m_netRateSent[m_netRateAt] = m_netRateTick ? ds / secs : 0.f;
+        m_netRateRecv[m_netRateAt] = m_netRateTick ? dr / secs : 0.f;
+        m_netRateAt = (m_netRateAt + 1) % 60;
+        m_netRateLastSent = t.sent;
+        m_netRateLastRecv = t.recvd;
+        m_netRateTick = now;
+    }
+
     if (!m_net.Block()) return;
     // The program it runs in is no longer the one attached: let it go (stop recording there).
     if (!m_proc.IsOpen() || m_proc.Pid() != m_net.Pid())
@@ -147,7 +327,8 @@ bool App::NetMatches(const NetPacket& p, const std::vector<std::string>& words)
 
 void App::DrawPackets()
 {
-    if (!Glass::BeginPanel(kWinPackets, &m_showPackets, ImVec2(Px(980), Px(680)))) return;
+    if (!Glass::BeginPanel(kWinPackets, &m_showPackets, ImVec2(Px(1040), Px(760)),
+                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) return;
     if (EndIfNoProcess(ICON_LINK, "Attach to a 64-bit program to see what it sends and receives over the network.")) return;
     if (!m_proc.Is64())
     {
@@ -159,79 +340,172 @@ void App::DrawPackets()
     const NetSniffer::State st = m_net.GetState();
     const bool live = m_net.Block() && m_net.Pid() == m_proc.Pid() &&
                       (st == NetSniffer::State::On || st == NetSniffer::State::Starting);
+    const auto& ps = m_net.Packets();
+    const Block* blk = live ? m_net.Block() : nullptr;
+    ImFont* bold = Glass::GetFonts().bold;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    bool startNow = false;
 
-    // ---- toolbar
-    if (!live)
+    // ---- header: status on the left, the capture controls on the right
+    BeginCard("##nethead", ImGui::GetFrameHeight() + Px(16));
     {
-        ImGui::BeginDisabled(st == NetSniffer::State::Stopping);
-        if (Glass::AccentButton(ICON_PLAY "  Start capture"))
+        // Status dot: breathes while capturing, steady when paused, hollow when off.
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float r = Px(4.5f), cy = p.y + ImGui::GetFrameHeight() * 0.5f;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec4 dot = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+        const char* title = "Not capturing";
+        std::string sub = "Start loads a small DLL into " + m_proc.Name() + " that hooks its Winsock and Schannel calls.";
+        if (st == NetSniffer::State::Stopping) title = "Unhooking...", sub.clear();
+        else if (st == NetSniffer::State::Starting) dot = Glass::kAccentHi, title = "Loading into the program...", sub.clear();
+        else if (blk && m_netPaused) dot = kColChanged, title = "Paused", sub = "Hooks stay in place; nothing is recorded.";
+        else if (blk)
         {
-            std::string err;
-            if (m_net.Start(m_proc.Pid(), err)) Log("Packets: capturing " + m_proc.Name());
-            else Log("Packets: " + err);
+            dot = kColOk;
+            title = "Capturing";
+            sub = m_proc.Name() + "  " + std::string(blk->status);
+        }
+        if (blk && !m_netPaused && st == NetSniffer::State::On)
+        {
+            const float t = (float)ImGui::GetTime();
+            const float pulse = 0.5f + 0.5f * std::sin(t * 3.2f);
+            dl->AddCircleFilled(ImVec2(p.x + r * 2, cy), r * (1.6f + pulse * 0.9f), ImGui::GetColorU32(Alpha(dot, 0.18f * (1 - pulse * 0.6f))));
+        }
+        if (blk || st != NetSniffer::State::Off) dl->AddCircleFilled(ImVec2(p.x + r * 2, cy), r, ImGui::GetColorU32(dot));
+        else dl->AddCircle(ImVec2(p.x + r * 2, cy), r, ImGui::GetColorU32(dot), 0, Px(1.5f));
+        // Right-aligned buttons, laid out from their widths.
+        auto bw = [&](const char* s) { return ImGui::CalcTextSize(s, nullptr, true).x + style.FramePadding.x * 2; };
+        const char* kStart = ICON_PLAY "  Start capture";
+        const char* kStop = ICON_STOP "  Stop";
+        const char* kPause = m_netPaused ? ICON_PLAY "  Resume" : ICON_PAUSE "  Pause";
+        const char* kClear = ICON_DELETE "  Clear";
+        const char* kOpts = ICON_SETTINGS "##netopts";
+        float w = bw(kClear) + bw(kOpts) + style.ItemSpacing.x * 2;
+        w += live ? bw(kStop) + bw(kPause) + style.ItemSpacing.x : bw(kStart) + Px(4);
+        const float buttonsX = ImGui::GetContentRegionMax().x - w;
+
+        ImGui::Dummy(ImVec2(r * 4 + Px(4), ImGui::GetFrameHeight()));
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        if (bold) ImGui::PushFont(bold);
+        ImGui::TextUnformatted(title);
+        if (bold) ImGui::PopFont();
+        float afterX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + style.ItemSpacing.x;
+        if (!sub.empty())
+        {
+            // The subtitle gives way to the buttons: cut with "..." when the window is narrow.
+            ImGui::SameLine(0, Px(10));
+            const ImVec2 sp = ImGui::GetCursorScreenPos();
+            const float maxX = ImGui::GetWindowPos().x + buttonsX - Px(12);
+            const ImVec2 ts = ImGui::CalcTextSize(sub.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), sp, ImVec2(maxX, sp.y + ts.y), maxX, maxX, sub.c_str(), nullptr, &ts);
+            ImGui::PopStyleColor();
+            ImGui::Dummy(ImVec2(std::max(0.f, std::min(ts.x, maxX - sp.x)), ts.y));
+            afterX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + style.ItemSpacing.x;
+        }
+        ImGui::SameLine(std::max(afterX, buttonsX));
+        if (!live)
+        {
+            ImGui::BeginDisabled(st == NetSniffer::State::Stopping);
+            if (Glass::AccentButton(kStart)) startNow = true;
+            ImGui::EndDisabled();
+        }
+        else
+        {
+            if (ImGui::Button(kPause)) m_netPaused = !m_netPaused;
+            ImGui::SameLine();
+            if (ImGui::Button(kStop)) m_net.Stop();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(ps.empty());
+        if (ImGui::Button(kClear))
+        {
+            m_net.Clear();
+            m_netSel = 0;
         }
         ImGui::EndDisabled();
-    }
-    else
-    {
-        if (ImGui::Button(ICON_STOP "  Stop")) m_net.Stop();
         ImGui::SameLine();
-        if (ImGui::Button(m_netPaused ? ICON_PLAY "  Resume" : ICON_PAUSE "  Pause")) m_netPaused = !m_netPaused;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_DELETE "  Clear"))
-    {
-        m_net.Clear();
-        m_netSel = 0;
-    }
-    ImGui::SameLine();
-    ImGui::Checkbox("TLS plaintext", &m_netTls);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Schannel's EncryptMessage / DecryptMessage: HTTPS and other TLS traffic before it is\n"
-                          "encrypted and after it is decrypted. Programs with their own TLS (OpenSSL, BoringSSL)\n"
-                          "only show up as encrypted socket data.");
-    ImGui::SameLine();
-    ImGui::Checkbox("Socket data", &m_netRaw);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The bytes as they go through Winsock (TLS traffic stays encrypted here).");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(Px(70));
-    ImGui::InputInt("KB max##snap", &m_netSnapKb, 0, 0);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Most bytes kept per packet; longer ones are cut (their full size is still shown).");
-
-    // ---- filter row
-    ImGui::SetNextItemWidth(Px(300));
-    ImGui::InputTextWithHint("##netfilter", ICON_FILTER "  Filter: address, host, port, function or text", m_netFilter,
-                             sizeof(m_netFilter));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(Px(110));
-    const char* dirs[] = { "All", "Sent", "Received" };
-    ImGui::Combo("##netdir", &m_netDir, dirs, 3);
-    ImGui::SameLine();
-    ImGui::Checkbox("Only TLS", &m_netOnlyTls);
-    ImGui::SameLine();
-    ImGui::Checkbox("Connects / closes", &m_netEvents);
-    ImGui::SameLine();
-    ImGui::Checkbox("Follow", &m_netFollow);
-
-    // ---- status
-    const auto& ps = m_net.Packets();
-    if (const Block* b = (live ? m_net.Block() : nullptr))
-    {
-        if (st == NetSniffer::State::Starting) ImGui::TextColored(Glass::kAccentHi, ICON_REFRESH "  Loading into the program...");
-        else ImGui::TextColored(kColOk, ICON_SHIELD_FILL "  Hooked %s", b->status);
-        if (b->dropped)
+        if (ImGui::Button(kOpts)) ImGui::OpenPopup("##netoptspop");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Capture options");
+        if (ImGui::BeginPopup("##netoptspop"))
         {
+            ImGui::SeparatorText("Record");
+            ImGui::Checkbox("TLS plaintext", &m_netTls);
             ImGui::SameLine();
-            ImGui::TextColored(kColChanged, "  %u lost (x90 fell behind)", b->dropped);
+            ImGui::TextDisabled("(?)");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Schannel's EncryptMessage / DecryptMessage: HTTPS and other TLS traffic before it is\n"
+                                  "encrypted and after it is decrypted. Programs with their own TLS (OpenSSL, BoringSSL)\n"
+                                  "only show up as encrypted socket data.");
+            ImGui::Checkbox("Socket data", &m_netRaw);
+            ImGui::SameLine();
+            ImGui::TextDisabled("(?)");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The bytes as they go through Winsock (TLS traffic stays encrypted here).");
+            ImGui::SeparatorText("Limit");
+            ImGui::SetNextItemWidth(Px(120));
+            ImGui::SliderInt("KB kept per packet", &m_netSnapKb, 1, 4096, "%d KB", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            ImGui::TextDisabled("Longer packets are cut; their full size is still shown.");
+            ImGui::EndPopup();
         }
     }
-    else if (st == NetSniffer::State::Stopping) ImGui::TextDisabled(ICON_REFRESH "  Unhooking...");
-    else ImGui::TextDisabled("Not capturing. Start hooks the program's Winsock and Schannel calls (a small DLL is loaded into it).");
-    ImGui::SameLine();
-    uint64_t sent = 0, recvd = 0;
-    for (const NetPacket& p : ps) (p.kind == kSend ? sent : recvd) += p.full;
-    ImGui::TextDisabled("   %zu packets  " ICON_FORWARD " %s  " ICON_BACK " %s%s", ps.size(), SizeText(sent).c_str(),
-                        SizeText(recvd).c_str(), m_net.Evicted() ? "  (oldest dropped to save memory)" : "");
+    EndCard();
+
+    if (startNow)
+    {
+        std::string err;
+        if (m_net.Start(m_proc.Pid(), err)) Log("Packets: capturing " + m_proc.Name());
+        else Log("Packets: " + err);
+    }
+
+    // ---- stat tiles
+    {
+        const NetSniffer::Totals& t = m_net.GetTotals();
+        const float gap = style.ItemSpacing.x;
+        const float tileW = (ImGui::GetContentRegionAvail().x - gap * 3) / 4;
+        ImFont* titleFont = Glass::GetFonts().title;
+        const float tileH = Px(14) + ImGui::GetTextLineHeight() * 2 + (titleFont ? Glass::FontPx(titleFont) : ImGui::GetFontSize()) +
+                            style.ItemSpacing.y * 2 + Px(2);
+        float avgRate = 0.f;
+        for (int i = 0; i < 60; i++) avgRate += (m_netRateSent[i] + m_netRateRecv[i]) / 60.f;
+        std::string kept = Thousands(ps.size()) + " kept";
+        if (m_net.Evicted()) kept += ", " + Thousands(m_net.Evicted()) + " dropped";
+        StatTile("##t1", tileW, tileH, "PACKETS", Thousands(t.sends + t.recvs), ImGui::GetStyleColorVec4(ImGuiCol_Text), kept);
+        ImGui::SameLine(0, gap);
+        StatTile("##t2", tileW, tileH, ICON_ARROW_UP " SENT", SizeText(t.sent), kColSend, Thousands(t.sends) + " packets");
+        ImGui::SameLine(0, gap);
+        StatTile("##t3", tileW, tileH, ICON_ARROW_DOWN " RECEIVED", SizeText(t.recvd), kColRecv, Thousands(t.recvs) + " packets");
+        ImGui::SameLine(0, gap);
+        std::string lost = blk && blk->dropped ? "  " + Thousands(blk->dropped) + " lost" : std::string();
+        StatTile("##t4", tileW, tileH, "AVERAGE, LAST 30 S", RateText(avgRate), ImGui::GetStyleColorVec4(ImGuiCol_Text),
+                 Thousands(t.connects) + " connections" + lost, m_netRateSent, m_netRateRecv, 60, m_netRateAt);
+    }
+
+    // ---- filter bar
+    {
+        const float segW = ImGui::CalcTextSize("All").x + ImGui::CalcTextSize("Sent").x + ImGui::CalcTextSize("Received").x +
+                           style.FramePadding.x * 6;
+        const float togW = ImGui::CalcTextSize(ICON_LOCK " TLS").x + ImGui::CalcTextSize(ICON_LINK " Events").x +
+                           ImGui::CalcTextSize(ICON_ARROW_DOWN " Follow").x + style.FramePadding.x * 6 + style.ItemSpacing.x * 2;
+        ImGui::SetNextItemWidth(std::max(Px(160), ImGui::GetContentRegionAvail().x - segW - togW - style.ItemSpacing.x * 3 - Px(8)));
+        ImGui::InputTextWithHint("##netfilter", ICON_SEARCH "  Filter by host, address, port, function or text", m_netFilter,
+                                 sizeof(m_netFilter));
+        ImGui::SameLine(0, style.ItemSpacing.x + Px(4));
+        if (Glass::SegmentedButton("All", m_netDir == 0)) m_netDir = 0;
+        ImGui::SameLine(0, 0);
+        if (Glass::SegmentedButton("Sent", m_netDir == 1)) m_netDir = 1;
+        ImGui::SameLine(0, 0);
+        if (Glass::SegmentedButton("Received", m_netDir == 2)) m_netDir = 2;
+        ImGui::SameLine(0, style.ItemSpacing.x + Px(4));
+        if (Glass::SegmentedButton(ICON_LOCK " TLS", m_netOnlyTls)) m_netOnlyTls = !m_netOnlyTls;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Only TLS plaintext");
+        ImGui::SameLine();
+        if (Glass::SegmentedButton(ICON_LINK " Events", m_netEvents)) m_netEvents = !m_netEvents;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show connects and closes");
+        ImGui::SameLine();
+        if (Glass::SegmentedButton(ICON_ARROW_DOWN " Follow", m_netFollow)) m_netFollow = !m_netFollow;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep the newest packet in view");
+    }
 
     // ---- the filtered list (indices into the deque), rebuilt when the filter changes, extended as packets come
     std::vector<std::string> words;
@@ -262,112 +536,212 @@ void App::DrawPackets()
         if (NetMatches(ps[m_netViewDone], words)) m_netView.push_back((uint32_t)m_netViewDone);
     const bool grew = m_netView.size() > before;
 
-    // ---- table (top) and the selected packet (bottom)
-    const float detailH = Px(260);
-    const float listH = std::max(Px(120), ImGui::GetContentRegionAvail().y - detailH - ImGui::GetStyle().ItemSpacing.y);
-    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
-                               ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
     const NetPacket* sel = nullptr;
+    if (m_netSel)
+        for (auto it = ps.rbegin(); it != ps.rend(); ++it)
+            if (it->id == m_netSel) { sel = &*it; break; }
+
+    // ---- table (top), splitter, the selected packet (bottom)
+    const float splitH = Px(9);
+    const float avail = ImGui::GetContentRegionAvail().y;
+    float detailH = sel ? std::clamp(Px(m_netDetailH), Px(140), std::max(Px(140), avail - Px(140))) : 0.f;
+    const float listH = std::max(Px(100), avail - (sel ? detailH + splitH + style.ItemSpacing.y * 2 : 0.f));
+
+    if (ps.empty())
+    {
+        ImGui::BeginChild("##netempty", ImVec2(-FLT_MIN, listH));
+        if (live)
+            Glass::EmptyState(ICON_GLOBE, "Listening", ("Waiting for " + m_proc.Name() + " to send or receive something.").c_str());
+        else if (Glass::EmptyState(ICON_GLOBE, "No packets yet",
+                                   "Start capture to see what the program sends and receives: socket data, and HTTPS and other "
+                                   "TLS traffic as plaintext.",
+                                   st == NetSniffer::State::Off ? ICON_PLAY "  Start capture" : nullptr))
+        {
+            std::string err;
+            if (m_net.Start(m_proc.Pid(), err)) Log("Packets: capturing " + m_proc.Name());
+            else Log("Packets: " + err);
+        }
+        ImGui::EndChild();
+        ImGui::End();
+        return;
+    }
+
+    const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+                               ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_BordersOuter;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(Px(8), Px(5)));
+    ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, ImVec4(1, 1, 1, 0.018f));
+    ImGui::PushStyleColor(ImGuiCol_TableBorderStrong, ImVec4(1, 1, 1, 0.07f));
     if (ImGui::BeginTable("##packets", 7, tf, ImVec2(-FLT_MIN, listH)))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, Px(96));
-        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Px(46));
-        ImGui::TableSetupColumn("Remote", ImGuiTableColumnFlags_WidthFixed, Px(260));
-        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Px(70));
-        ImGui::TableSetupColumn("Function", ImGuiTableColumnFlags_WidthFixed, Px(110));
-        ImGui::TableSetupColumn("Socket", ImGuiTableColumnFlags_WidthFixed, Px(60));
+        ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, Px(92));
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Px(58));
+        ImGui::TableSetupColumn("Remote", ImGuiTableColumnFlags_WidthFixed, Px(236));
+        ImGui::TableSetupColumn("Proto", ImGuiTableColumnFlags_WidthFixed, Px(52));
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, Px(64));
+        ImGui::TableSetupColumn("Function", ImGuiTableColumnFlags_WidthFixed, Px(122));
         ImGui::TableSetupColumn("Data", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
-        if (m_mono) ImGui::PushFont(m_mono);
         ImGuiListClipper clip;
         clip.Begin((int)m_netView.size());
         while (clip.Step())
             for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++)
             {
                 const NetPacket& p = ps[m_netView[r]];
+                const bool event = p.kind == kConnect || p.kind == kClose;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::PushID((int)(p.id & 0x7FFFFFFF));
-                const std::string t = netfmt::Time(p.time);
                 // Select on press: while packets arrive the row can move before the button comes up.
-                ImGui::Selectable(t.c_str(), m_netSel == p.id, ImGuiSelectableFlags_SpanAllColumns);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::Selectable(netfmt::Time(p.time).c_str(), m_netSel == p.id, ImGuiSelectableFlags_SpanAllColumns);
+                ImGui::PopStyleColor();
                 if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) m_netSel = p.id;
                 ImGui::PopID();
-                const bool event = p.kind == kConnect || p.kind == kClose;
-                if (event) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+
                 ImGui::TableNextColumn();
-                const char* dir = p.kind == kSend ? ICON_FORWARD : p.kind == kRecv ? ICON_BACK : p.kind == kConnect ? ICON_LINK : ICON_STOP;
-                if (p.flags & kFlagTls) ImGui::TextColored(kColOk, "%s TLS", dir);
-                else ImGui::Text("%s%s", dir, (p.flags & kFlagUdp) ? " UDP" : "");
+                DirectionPill(p);
+
                 ImGui::TableNextColumn();
                 const std::string ep = netfmt::Endpoint(p.remote);
                 const std::string host = m_netNames.Get(netfmt::Ip(p.remote));
+                if (event) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 if (host.empty()) ImGui::TextUnformatted(ep.c_str());
-                else ImGui::Text("%s  %s", host.c_str(), ep.c_str());
-                ImGui::TableNextColumn();
-                if (!event) ImGui::Text("%u%s", p.full, (p.flags & kFlagTruncated) ? "+" : "");
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(ApiName(p.api));
-                ImGui::TableNextColumn();
-                if (p.socket) ImGui::Text("%llX", (unsigned long long)p.socket);
-                ImGui::TableNextColumn();
-                if (event) ImGui::TextUnformatted(p.kind == kConnect ? "connect" : "close");
-                else ImGui::TextUnformatted(Printable(p.data, 160).c_str());
+                else
+                {
+                    ImGui::TextUnformatted(host.c_str());
+                    ImGui::SameLine(0, Px(6));
+                    ImGui::TextDisabled("%s", ep.c_str());
+                }
                 if (event) ImGui::PopStyleColor();
+
+                ImGui::TableNextColumn();
+                if (p.flags & kFlagTls) Pill(ICON_LOCK " TLS", kColTls);
+                else ImGui::TextDisabled("%s", (p.flags & kFlagUdp) ? "UDP" : "TCP");
+
+                ImGui::TableNextColumn();
+                if (!event)
+                {
+                    char sz[32];
+                    snprintf(sz, sizeof(sz), "%s%s", Thousands(p.full).c_str(), (p.flags & kFlagTruncated) ? "+" : "");
+                    const float tw = ImGui::CalcTextSize(sz).x;
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - tw);
+                    ImGui::TextUnformatted(sz);
+                }
+
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", ApiName(p.api));
+
+                ImGui::TableNextColumn();
+                if (!event)
+                {
+                    if (m_mono) ImGui::PushFont(m_mono);
+                    ImGui::PushStyleColor(ImGuiCol_Text, Alpha(ImGui::GetStyleColorVec4(ImGuiCol_Text), 0.78f));
+                    ImGui::TextUnformatted(Printable(p.data, 200).c_str());
+                    ImGui::PopStyleColor();
+                    if (m_mono) ImGui::PopFont();
+                }
             }
-        if (m_mono) ImGui::PopFont();
         if (m_netFollow && grew && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - Px(40)) ImGui::SetScrollHereY(1.0f);
         ImGui::EndTable();
     }
-    if (m_netSel)
-        for (auto it = ps.rbegin(); it != ps.rend(); ++it)
-            if (it->id == m_netSel) { sel = &*it; break; }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar();
 
     if (!sel)
     {
-        if (ps.empty() && live) ImGui::TextDisabled("Waiting for the program to send or receive something...");
-        else if (!ps.empty()) ImGui::TextDisabled("Select a packet to see its bytes.");
         ImGui::End();
         return;
     }
 
+    // ---- splitter: drag to give the table or the packet more room
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImGui::InvisibleButton("##netsplit", ImVec2(w, splitH));
+        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        if (ImGui::IsItemActive()) m_netDetailH = std::max(140.f, m_netDetailH - ImGui::GetIO().MouseDelta.y * 16.f / ImGui::GetFontSize());
+        const float cx = p.x + w * 0.5f, cy = p.y + splitH * 0.5f;
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(cx - Px(22), cy), ImVec2(cx + Px(22), cy),
+                                            ImGui::GetColorU32(ImVec4(1, 1, 1, hot ? 0.45f : 0.16f)), Px(3));
+    }
+
     // ---- selected packet
-    const std::string remote = netfmt::Endpoint(sel->remote);
-    ImGui::Text("%s  %s  %u bytes%s  via %s", sel->kind == kSend ? "Sent to" : sel->kind == kRecv ? "Received from" : "Socket",
-                remote.c_str(), sel->full, (sel->flags & kFlagTruncated) ? " (cut)" : "", ApiName(sel->api));
-    ImGui::SameLine();
-    ImGui::TextDisabled("  local %s, thread %u%s%s", netfmt::Endpoint(sel->local).c_str(), sel->tid,
-                        (sel->flags & kFlagTls) ? ", TLS plaintext" : "",
-                        (sel->flags & kFlagGuessed) ? " (socket: the one this thread last used)" : "");
+    ImGui::BeginChild("##netdetail", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    {
+        const bool event = sel->kind == kConnect || sel->kind == kClose;
+        const ImVec4 dirCol = sel->kind == kSend ? kColSend : sel->kind == kRecv ? kColRecv : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+        const std::string remote = netfmt::Endpoint(sel->remote);
+        const std::string host = m_netNames.Get(netfmt::Ip(sel->remote));
+        const char* verb = sel->kind == kSend ? "Sent to" : sel->kind == kRecv ? "Received from" : sel->kind == kConnect ? "Connected to" : "Closed";
+        ImFont* title = Glass::GetFonts().title;
+        ImGui::TextColored(dirCol, "%s", sel->kind == kSend ? ICON_ARROW_UP : sel->kind == kRecv ? ICON_ARROW_DOWN : ICON_LINK);
+        ImGui::SameLine(0, Px(8));
+        if (title) ImGui::PushFont(title);
+        ImGui::Text("%s %s", verb, host.empty() ? remote.c_str() : host.c_str());
+        if (title) ImGui::PopFont();
+        // Details as tags on one line.
+        ImGui::Dummy(ImVec2(0, Px(1)));
+        const ImVec4 neutral = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+        if (!host.empty()) { Pill(remote.c_str(), neutral); ImGui::SameLine(); }
+        if (!event)
+        {
+            Pill((Thousands(sel->full) + " bytes" + ((sel->flags & kFlagTruncated) ? ", " + Thousands(sel->data.size()) + " kept" : "")).c_str(),
+                 neutral);
+            ImGui::SameLine();
+        }
+        Pill(ApiName(sel->api), neutral);
+        ImGui::SameLine();
+        if (sel->flags & kFlagTls) { Pill(ICON_LOCK " TLS plaintext", kColTls); ImGui::SameLine(); }
+        else if (sel->flags & kFlagUdp) { Pill("UDP", neutral); ImGui::SameLine(); }
+        ImGui::TextDisabled(" local %s  thread %u  %s", netfmt::Endpoint(sel->local).c_str(), sel->tid, netfmt::Time(sel->time).c_str());
+        if (sel->flags & kFlagGuessed)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(?)");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The socket is a guess: the one this thread last used.");
+        }
+    }
+    ImGui::Dummy(ImVec2(0, Px(2)));
 
     if (ImGui::BeginTabBar("##pkt"))
     {
-        if (ImGui::BeginTabItem("Hex"))
+        if (ImGui::BeginTabItem(ICON_GRID "  Hex"))
         {
-            HexDump("##hex", sel->data, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing(), m_mono);
+            const float h = std::max(Px(60), ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
+            HexDump("##hex", sel->data, h, m_mono);
             if (ImGui::Button(ICON_COPY "  Copy hex")) ImGui::SetClipboardText(HexLine(sel->data).c_str());
             ImGui::SameLine();
             if (ImGui::Button(ICON_COPY "  Copy text")) ImGui::SetClipboardText(Printable(sel->data, sel->data.size()).c_str());
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Text"))
+        if (ImGui::BeginTabItem(ICON_TEXT "  Text"))
         {
-            if (m_mono) ImGui::PushFont(m_mono);
-            if (ImGui::BeginChild("##txt", ImVec2(-FLT_MIN, -FLT_MIN), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar))
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0.18f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.06f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(6));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(10), Px(6)));
+            const float h = std::max(Px(60), ImGui::GetContentRegionAvail().y);
+            const bool open = ImGui::BeginChild("##txt", ImVec2(-FLT_MIN, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                                ImGuiWindowFlags_HorizontalScrollbar);
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+            if (open)
             {
+                if (m_mono) ImGui::PushFont(m_mono);
                 // Lines as sent: keep the line breaks, dot out the other control bytes.
                 std::string t;
                 for (char c : sel->data)
                     t += (c == '\n' || ((unsigned char)c >= 32 && (unsigned char)c < 127)) ? c : (c == '\r' ? '\0' : '.');
                 t.erase(std::remove(t.begin(), t.end(), '\0'), t.end());
                 ImGui::TextUnformatted(t.c_str(), t.c_str() + t.size());
+                if (m_mono) ImGui::PopFont();
             }
             ImGui::EndChild();
-            if (m_mono) ImGui::PopFont();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Resend"))
+        if (ImGui::BeginTabItem(ICON_FORWARD "  Resend"))
         {
             // Defaults for this packet, once.
             if (m_netResendFor != sel->id)
@@ -384,16 +758,21 @@ void App::DrawPackets()
                 snprintf(m_netHost, sizeof(m_netHost), "%s", host.c_str());
                 m_netPort = sel->remote.port;
             }
-            ImGui::TextWrapped("Sends this packet's bytes again from x90, on a new connection of its own (not the "
-                               "program's), and shows what comes back. TLS sends the plaintext over a new TLS session.");
-            const char* protos[] = { "TCP", "TLS", "UDP" };
-            ImGui::SetNextItemWidth(Px(80));
-            ImGui::Combo("##proto", &m_netProto, protos, 3);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(Px(260));
+            ImGui::TextDisabled("Sends these %s bytes again from x90 on a new connection of its own, and shows the reply.",
+                                Thousands(sel->data.size()).c_str());
+            // Protocol switch, then where to, then Send.
+            if (Glass::SegmentedButton("TCP", m_netProto == 0)) m_netProto = 0;
+            ImGui::SameLine(0, 0);
+            if (Glass::SegmentedButton(ICON_LOCK " TLS", m_netProto == 1)) m_netProto = 1;
+            ImGui::SameLine(0, 0);
+            if (Glass::SegmentedButton("UDP", m_netProto == 2)) m_netProto = 2;
+            ImGui::SameLine(0, style.ItemSpacing.x + Px(4));
+            ImGui::SetNextItemWidth(Px(240));
             ImGui::InputTextWithHint("##host", "host or IP", m_netHost, sizeof(m_netHost));
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(Px(80));
+            ImGui::SameLine(0, Px(4));
+            ImGui::TextDisabled(":");
+            ImGui::SameLine(0, Px(4));
+            ImGui::SetNextItemWidth(Px(64));
             ImGui::InputInt("##port", &m_netPort, 0, 0);
             m_netPort = std::clamp(m_netPort, 0, 65535);
             if (m_netProto == 1)
@@ -403,16 +782,24 @@ void App::DrawPackets()
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(m_netResend.Busy() || !m_netHost[0] || !m_netPort || sel->data.empty());
-            if (Glass::AccentButton(ICON_FORWARD "  Send"))
+            if (Glass::AccentButton(m_netResend.Busy() ? ICON_REFRESH "  Sending..." : ICON_FORWARD "  Send"))
                 m_netResend.Start((Resender::Proto)m_netProto, m_netHost, (uint16_t)m_netPort, sel->data, m_netVerify);
             ImGui::EndDisabled();
             std::string status, reply;
             m_netResend.Result(status, reply);
-            if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
-            if (!reply.empty()) HexDump("##reply", reply, ImGui::GetContentRegionAvail().y, m_mono);
+            if (!status.empty())
+            {
+                ImGui::Dummy(ImVec2(0, Px(2)));
+                if (!reply.empty()) Pill((ICON_ARROW_DOWN " " + Thousands(reply.size()) + " bytes back").c_str(), kColRecv);
+                else Pill(m_netResend.Busy() ? ICON_REFRESH " working" : ICON_INFO " no reply", ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::SameLine();
+                ImGui::TextWrapped("%s", status.c_str());
+            }
+            if (!reply.empty()) HexDump("##reply", reply, std::max(Px(60), ImGui::GetContentRegionAvail().y), m_mono);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
     }
+    ImGui::EndChild();
     ImGui::End();
 }

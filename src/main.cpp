@@ -2,6 +2,7 @@
 #include "app/app.h"
 
 #include "imgui.h"
+#include "imgui_internal.h" // ImTextCharFromUtf8
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
@@ -221,6 +222,7 @@ static HWND g_hwnd = nullptr;
 static const float* g_clear = nullptr;
 static bool g_inFrame = false;    // a frame is being built (WndProc must not start another)
 static bool g_inSizeMove = false; // the user is dragging the window's edge or caption
+static HICON g_bigIcon = nullptr, g_smallIcon = nullptr; // x90's icon, also on popped-out panels
 constexpr UINT_PTR kSizeMoveTimer = 1;
 
 // One frame: apply a pending resize, build the UI, present. Called by the main loop, and from WndProc
@@ -518,6 +520,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
                                       GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
     HICON smallIcon = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                         GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    g_bigIcon = bigIcon;
+    g_smallIcon = smallIcon;
     WNDCLASSEXW wc{ sizeof(wc), CS_CLASSDC, WndProc, 0, 0, hInstance, bigIcon ? bigIcon : LoadIconW(nullptr, IDI_APPLICATION),
                     LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, L"X90Class", smallIcon };
     RegisterClassExW(&wc);
@@ -571,7 +575,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     ImGuiIO& io = ImGui::GetIO();
     // Viewports let panels be dragged out of the main window into their own OS windows.
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_ViewportsEnable;
-    io.ConfigViewportsNoTaskBarIcon = true;
+    // Each popped-out panel gets its own taskbar button, grouped under x90's: hovering the icon shows a
+    // thumbnail of every window, and clicking one brings it forward.
+    io.ConfigViewportsNoTaskBarIcon = false;
     // Popped-out panels aren't owned by the main window, so either can be in front (Tools menu brings one back).
     io.ConfigViewportsNoDefaultParent = true;
     // Resize windows whose monitor DPI changes (a panel dragged to another screen keeps its physical size).
@@ -632,6 +638,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             ICON_ERROR, ICON_CHECK, ICON_LAYERS, ICON_EYE, ICON_EDIT, ICON_WIN_MIN, ICON_WIN_MAX, ICON_WIN_RESTORE, ICON_WIN_CLOSE,
             ICON_KEYBOARD, ICON_FILTER, ICON_FINGERPRINT, ICON_POINTER, ICON_CHART, ICON_SPEED, ICON_MONITOR,
             ICON_PACKAGE, ICON_TEXT, ICON_SLIDERS, ICON_PAGE, ICON_BOOKS, ICON_BOOKMARK, ICON_CHEVRON_DOWN, ICON_BREAKPOINT,
+            ICON_LOCK, ICON_ARROW_UP, ICON_ARROW_DOWN, ICON_GLOBE,
         };
         ImFontGlyphRangesBuilder rb;
         for (const char* s : kIcons) rb.AddText(s);
@@ -741,6 +748,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         DWM_WINDOW_CORNER_PREFERENCE round = DWMWCP_ROUND;
         DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof(round));
+        // x90's icon on its taskbar thumbnail and in Alt+Tab (ImGui's window class has none).
+        if (g_bigIcon) SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)g_bigIcon);
+        if (g_smallIcon) SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)g_smallIcon);
         // ImGui shows the window before its first frame is drawn, which flashed black when a panel
         // was dragged out. Keep it invisible until that frame is presented.
         BOOL cloak = TRUE;
@@ -758,6 +768,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             DwmSetWindowAttribute(*it, DWMWA_CLOAK, &cloak, sizeof(cloak));
             g_uncloakAfterPresent.erase(it);
         }
+    };
+    // Taskbar and Alt+Tab titles: the panel's name without its icon glyph (private-use characters
+    // the system font can't draw), then " - x90" so the windows read as one app.
+    static void (*setWindowTitle)(ImGuiViewport*, const char*) = nullptr;
+    setWindowTitle = pio.Platform_SetWindowTitle;
+    pio.Platform_SetWindowTitle = [](ImGuiViewport* vp, const char* title) {
+        std::string clean;
+        for (const char* p = title; *p;)
+        {
+            unsigned int c = 0;
+            const int n = ImTextCharFromUtf8(&c, p, nullptr);
+            if (n <= 0) break;
+            const bool icon = (c >= 0xE000 && c <= 0xF8FF) || c >= 0xF0000;
+            if (!icon && !(c == ' ' && (clean.empty() || clean.back() == ' '))) clean.append(p, n);
+            p += n;
+        }
+        while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+        clean = clean.empty() ? std::string("x90") : clean + " - x90";
+        setWindowTitle(vp, clean.c_str());
     };
     // Docking a panel back released its swap chain while the window was still on screen (black for a
     // frame before it closed): hide it first.

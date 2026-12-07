@@ -56,6 +56,14 @@ public:
     void Clear();
     uint64_t Evicted() const { return m_evicted; }     // dropped here to stay under the memory cap
     uint64_t KeptBytes() const { return m_keptBytes; }
+    // Since the last Clear (packets dropped for memory still count).
+    struct Totals
+    {
+        uint64_t sent = 0, recvd = 0;   // bytes the calls moved
+        uint64_t sends = 0, recvs = 0;  // packets
+        uint64_t connects = 0;
+    };
+    const Totals& GetTotals() const { return m_totals; }
     size_t MaxPackets = 200000;
     size_t MaxBytes = 512u << 20;
 
@@ -73,6 +81,7 @@ private:
     uint64_t m_nextId = 1;
     uint64_t m_evicted = 0;
     uint64_t m_keptBytes = 0;
+    Totals m_totals;
 };
 
 namespace netfmt

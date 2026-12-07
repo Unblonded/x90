@@ -313,11 +313,13 @@ void SetSmoothScroll(bool on)
 void SmoothWheel()
 {
     // Whole wheel notches (a classic mouse) are taken out of this frame's input and handed back a
-    // piece per frame, easing out over ~0.25 s, so every scrolling window glides instead of jumping.
+    // piece per frame, easing out over ~0.12 s, so every scrolling window glides instead of jumping.
     // Fractional deltas (touchpads, free-spinning wheels) are already smooth and pass straight through.
     static ImVec2 pending(0.f, 0.f);
+    static ImVec2 notchMouse(0.f, 0.f); // where the mouse was at the last notch
     ImGuiContext& g = *GImGui;
     ImGuiIO& io = g.IO;
+    bool flush = !g_smoothScroll;
     if (g_smoothScroll)
     {
         for (int i = 0; i < g.InputEventsQueue.Size;)
@@ -336,16 +338,27 @@ void SmoothWheel()
             if (y * pending.y < 0.f) pending.y = 0.f;
             pending.x += x;
             pending.y += y;
+            notchMouse = io.MousePos;
             g.InputEventsQueue.erase(g.InputEventsQueue.Data + i);
         }
     }
     if (pending.x == 0.f && pending.y == 0.f) return;
 
+    // The mouse moved on mid-glide (the user is pointing at something now): land the scroll at once,
+    // so the content stops sliding under the pointer and hovering is steady.
+    const ImVec2 mouse = io.MousePos;
+    if (ImGui::IsMousePosValid(&mouse) && ImGui::IsMousePosValid(&notchMouse) &&
+        ImLengthSqr(ImVec2(mouse.x - notchMouse.x, mouse.y - notchMouse.y)) > 6.f * 6.f)
+        flush = true;
+    // Any button press also ends the glide: a click goes where the content is now going to be.
+    for (int b = 0; b < ImGuiMouseButton_COUNT; b++) flush |= io.MouseDown[b];
+
+    // A short ease-out (~0.12 s to settle): smooth to the eye, quick enough to feel direct.
     const float dt = io.DeltaTime > 0.f ? ImMin(io.DeltaTime, 0.1f) : 1.f / 60.f;
-    const float k = g_smoothScroll ? 1.f - std::exp(-dt / 0.06f) : 1.f; // off: flush the rest now
+    const float k = flush ? 1.f : 1.f - std::exp(-dt / 0.03f);
     ImVec2 step(pending.x * k, pending.y * k);
-    if (std::fabs(pending.x - step.x) < 0.004f) step.x = pending.x;
-    if (std::fabs(pending.y - step.y) < 0.004f) step.y = pending.y;
+    if (std::fabs(pending.x - step.x) < 0.02f) step.x = pending.x;
+    if (std::fabs(pending.y - step.y) < 0.02f) step.y = pending.y;
     pending.x -= step.x;
     pending.y -= step.y;
     if (step.x != 0.f || step.y != 0.f) io.AddMouseWheelEvent(step.x, step.y);

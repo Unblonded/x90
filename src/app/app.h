@@ -587,6 +587,10 @@ private:
     char m_netHost[256] = {};
     int m_netPort = 0;
     bool m_netVerify = false;
+    float m_netDetailH = 300.f;      // height of the selected-packet pane (unscaled px, splitter)
+    float m_netRateSent[60] = {}, m_netRateRecv[60] = {}; // bytes/s, one sample per 0.5 s (30 s)
+    int m_netRateAt = 0;             // next sample slot
+    uint64_t m_netRateTick = 0, m_netRateLastSent = 0, m_netRateLastRecv = 0;
 
     // Unity classes (unityview.cpp)
     void DrawUnity();

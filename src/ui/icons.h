@@ -58,6 +58,10 @@
 #define ICON_BOOKS        "\xee\xa3\xb1" // U+E8F1
 #define ICON_BOOKMARK     "\xee\xa2\xa4" // U+E8A4
 #define ICON_CHEVRON_DOWN "\xee\x9c\x8d" // U+E70D
+#define ICON_LOCK         "\xee\x9c\xae" // U+E72E
+#define ICON_ARROW_UP     "\xee\x9d\x8a" // U+E74A
+#define ICON_ARROW_DOWN   "\xee\x9d\x8b" // U+E74B
+#define ICON_GLOBE        "\xee\x9d\xb4" // U+E774
 #define ICON_BREAKPOINT   "\xee\x9f\x88" // U+E7C8 (Record: a filled circle)
 #define ICON_WIN_MIN      "\xee\xa4\xa1" // U+E921
 #define ICON_WIN_MAX      "\xee\xa4\xa2" // U+E922

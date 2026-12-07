@@ -109,6 +109,7 @@ void NetSniffer::Clear()
     m_packets.clear();
     m_keptBytes = 0;
     m_evicted = 0;
+    m_totals = Totals{};
 }
 
 void NetSniffer::Drain()
@@ -141,6 +142,9 @@ void NetSniffer::Drain()
             p.remote = r->remote;
             p.data.assign((const char*)(r + 1), r->len);
             m_keptBytes += p.data.size();
+            if (p.kind == kSend) { m_totals.sent += p.full; m_totals.sends++; }
+            else if (p.kind == kRecv) { m_totals.recvd += p.full; m_totals.recvs++; }
+            else if (p.kind == kConnect) m_totals.connects++;
             m_packets.push_back(std::move(p));
         }
         tail += size;
