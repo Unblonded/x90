@@ -6867,11 +6867,31 @@ static int ImGui::UpdateWindowManualResize(ImGuiWindow* window, const ImVec2& si
         // Using the FlattenChilds button flag we make the resize button accessible even if we are hovering over a child window
         bool hovered, held;
         ImRect resize_rect(corner - def.InnerDir * grip_hover_outer_size, corner + def.InnerDir * grip_hover_inner_size);
+        ImRect grip_square = resize_rect; // the drag below measures the click from this square's Min
+        if (grip_square.Min.x > grip_square.Max.x) ImSwap(grip_square.Min.x, grip_square.Max.x);
+        if (grip_square.Min.y > grip_square.Max.y) ImSwap(grip_square.Min.y, grip_square.Max.y);
+        if (def.CornerPosN.y == 0.0f)
+        {
+            // x90: upper corners. A full square would cover the title bar's close button, so each is an L along the
+            // two edges instead (as thick as the edge bands): the strip under the mouse is the one submitted.
+            const float band = g.WindowsBorderHoverPadding;
+            ImRect along_top(corner - def.InnerDir * grip_hover_outer_size, corner + ImVec2(def.InnerDir.x * grip_hover_inner_size, def.InnerDir.y * band));
+            ImRect along_side(corner - def.InnerDir * grip_hover_outer_size, corner + ImVec2(def.InnerDir.x * band, def.InnerDir.y * grip_hover_inner_size));
+            auto normalize = [](ImRect& r) {
+                if (r.Min.x > r.Max.x) ImSwap(r.Min.x, r.Max.x);
+                if (r.Min.y > r.Max.y) ImSwap(r.Min.y, r.Max.y);
+            };
+            normalize(along_top);
+            normalize(along_side);
+            resize_rect = (!along_top.Contains(g.IO.MousePos) && along_side.Contains(g.IO.MousePos)) ? along_side : along_top;
+        }
         if (resize_rect.Min.x > resize_rect.Max.x) ImSwap(resize_rect.Min.x, resize_rect.Max.x);
         if (resize_rect.Min.y > resize_rect.Max.y) ImSwap(resize_rect.Min.y, resize_rect.Max.y);
         ImGuiID resize_grip_id = window->GetID(resize_grip_n); // == GetWindowResizeCornerID()
         ItemAdd(resize_rect, resize_grip_id, NULL, ImGuiItemFlags_NoNav);
         ButtonBehavior(resize_rect, resize_grip_id, &hovered, &held, ImGuiButtonFlags_FlattenChildren | ImGuiButtonFlags_NoNavFocus);
+        if (g.ActiveId == resize_grip_id && g.ActiveIdIsJustActivated)
+            g.ActiveIdClickOffset = g.IO.MousePos - grip_square.Min; // x90: an upper corner's strip has another Min
         //GetForegroundDrawList(window)->AddRect(resize_rect.Min, resize_rect.Max, IM_COL32(255, 255, 0, 255));
         if (hovered || held)
             SetMouseCursor((resize_grip_n & 1) ? ImGuiMouseCursor_ResizeNESW : ImGuiMouseCursor_ResizeNWSE);
@@ -7921,7 +7941,7 @@ bool ImGui::Begin(const char* name, bool* p_open, ImGuiWindowFlags flags)
         // Handle manual resize: Resize Grips, Borders, Gamepad
         int border_hovered = -1, border_held = -1;
         ImU32 resize_grip_col[4] = {};
-        const int resize_grip_count = ((flags & ImGuiWindowFlags_ChildWindow) && !(flags & ImGuiWindowFlags_Popup)) ? 0 : g.IO.ConfigWindowsResizeFromEdges ? 2 : 1; // Allow resize from lower-left if we have the mouse cursor feedback for it.
+        const int resize_grip_count = ((flags & ImGuiWindowFlags_ChildWindow) && !(flags & ImGuiWindowFlags_Popup)) ? 0 : g.IO.ConfigWindowsResizeFromEdges ? 4 : 1; // Allow resize from the other corners if we have the mouse cursor feedback for it. (x90: all four corners, was 2)
         const float resize_grip_draw_size = IM_TRUNC(ImMax(g.FontSize * 1.10f, window->WindowRounding + 1.0f + g.FontSize * 0.2f));
         if (handle_borders_and_resize_grips && !window->Collapsed)
             if (int auto_fit_mask = UpdateWindowManualResize(window, size_auto_fit, &border_hovered, &border_held, resize_grip_count, &resize_grip_col[0], visibility_rect))
