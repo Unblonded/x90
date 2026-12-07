@@ -34,6 +34,7 @@
     <ClCompile Include="src\app\app.cpp"><Filter>src\app</Filter></ClCompile>
     <ClCompile Include="src\app\netview.cpp"><Filter>src\app</Filter></ClCompile>
     <ClCompile Include="src\code\netsniff.cpp"><Filter>src\code</Filter></ClCompile>
+    <ClCompile Include="src\code\netdecode.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\ui\hexview.cpp"><Filter>src\ui</Filter></ClCompile>
     <ClCompile Include="src\core\target.cpp"><Filter>src\core</Filter></ClCompile>
     <ClCompile Include="src\scan\scanner.cpp"><Filter>src\scan</Filter></ClCompile>

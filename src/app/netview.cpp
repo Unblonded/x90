@@ -5,11 +5,13 @@
 #include "app/app_ui.h"
 #include "ui/ui.h"
 #include "imgui_internal.h"
+#include "code/netdecode.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 using namespace netipc;
 
@@ -252,6 +254,195 @@ void HexDump(const char* id, const std::string& d, float height, ImFont* mono)
     }
     ImGui::EndChild();
 }
+
+// ---- decoded view (netdecode): coloured spans, wrapped to the width
+
+ImVec4 RoleColor(netdecode::Role r)
+{
+    using R = netdecode::Role;
+    const ImVec4 text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    switch (r)
+    {
+    case R::Dim: return Alpha(text, 0.40f);
+    case R::Punct: return Alpha(text, 0.45f);
+    case R::Key: return ImVec4(0.60f, 0.74f, 1.00f, 1.0f);
+    case R::Str: return ImVec4(0.66f, 0.86f, 0.60f, 1.0f);
+    case R::Num: return ImVec4(0.96f, 0.74f, 0.50f, 1.0f);
+    case R::Kw: return ImVec4(0.86f, 0.62f, 0.94f, 1.0f);
+    case R::Method: return ImVec4(0.45f, 0.86f, 0.92f, 1.0f);
+    case R::Path: return text;
+    case R::Ok: return ImVec4(0.56f, 0.86f, 0.62f, 1.0f);
+    case R::Redirect: return ImVec4(0.56f, 0.80f, 0.96f, 1.0f);
+    case R::Warn: return ImVec4(0.96f, 0.78f, 0.44f, 1.0f);
+    case R::Bad: return ImVec4(0.96f, 0.54f, 0.54f, 1.0f);
+    case R::Heading: return Alpha(kColAccent, 0.95f);
+    case R::Hex: return Alpha(text, 0.58f);
+    case R::Accent: return ImVec4(0.80f, 0.70f, 1.00f, 1.0f);
+    default: return Alpha(text, 0.92f);
+    }
+}
+
+// Methods and status codes get a tinted tag behind them.
+bool IsTag(netdecode::Role r)
+{
+    using R = netdecode::Role;
+    return r == R::Method || r == R::Ok || r == R::Redirect || r == R::Warn || r == R::Bad;
+}
+
+// Draws spans from `pos` (one line, no wrapping); returns the x it ended at. Stops past `maxX`.
+float DrawSpans(ImDrawList* dl, ImVec2 pos, const std::vector<netdecode::Span>& spans, float maxX, bool tags)
+{
+    const float h = ImGui::GetTextLineHeight();
+    for (const auto& sp : spans)
+    {
+        if (pos.x > maxX) break;
+        const float w = ImGui::CalcTextSize(sp.text.c_str(), sp.text.c_str() + sp.text.size()).x;
+        const ImVec4 c = RoleColor(sp.role);
+        if (tags && IsTag(sp.role))
+        {
+            const float pad = Px(4);
+            dl->AddRectFilled(ImVec2(pos.x - pad, pos.y - Px(1)), ImVec2(pos.x + w + pad, pos.y + h + Px(1)), ImGui::GetColorU32(Alpha(c, 0.15f)),
+                              Px(4));
+        }
+        dl->AddText(pos, ImGui::GetColorU32(c), sp.text.c_str(), sp.text.c_str() + sp.text.size());
+        pos.x += w;
+    }
+    return pos.x;
+}
+
+struct DecodeCache
+{
+    uint64_t key = ~0ull;
+    netdecode::Decoded dec;
+    int cols = -1;
+    struct Row
+    {
+        std::vector<netdecode::Span> spans;
+        bool heading = false;
+        bool cont = false; // continues the line above
+    };
+    std::vector<Row> rows;
+
+    void Set(uint64_t k, const std::string& data, const netdecode::Hint& hint)
+    {
+        if (k == key) return;
+        key = k;
+        dec = netdecode::Decode(data, hint);
+        cols = -1;
+    }
+
+    // Splits each line into rows of `n` columns; continuations start at the line's indent.
+    void Wrap(int n)
+    {
+        if (n == cols) return;
+        cols = n;
+        rows.clear();
+        for (const auto& line : dec.lines)
+        {
+            Row row;
+            row.heading = !line.spans.empty() && line.spans[0].role == netdecode::Role::Heading;
+            const int ind = std::min(line.indent, n / 2);
+            int col = 0;
+            for (const auto& sp : line.spans)
+            {
+                std::string t = sp.text;
+                while (!t.empty())
+                {
+                    const int room = n - col;
+                    const size_t cp = netdecode::CodePoints(t);
+                    if ((int)cp <= room)
+                    {
+                        row.spans.push_back({ sp.role, t });
+                        col += (int)cp;
+                        break;
+                    }
+                    size_t off = room > 0 ? netdecode::ByteOffset(t, (size_t)room) : 0;
+                    // Break after a space when there is one in the back half.
+                    if (off > 1)
+                    {
+                        const size_t s = t.rfind(' ', off - 1);
+                        if (s != std::string::npos && s + 1 > off / 2) off = s + 1;
+                    }
+                    if (off) row.spans.push_back({ sp.role, t.substr(0, off) });
+                    rows.push_back(std::move(row));
+                    row = Row();
+                    row.cont = true;
+                    if (ind) row.spans.push_back({ netdecode::Role::Plain, std::string((size_t)ind, ' ') });
+                    col = ind;
+                    t.erase(0, off);
+                }
+            }
+            rows.push_back(std::move(row));
+        }
+    }
+};
+
+// The decoded packet in a dark well, wrapped to its width, with a row clipper for big bodies.
+void DecodedView(const char* id, DecodeCache& cache, float height, ImFont* mono)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0.18f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.06f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(6));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(14), Px(10)));
+    const bool open = ImGui::BeginChild(id, ImVec2(-FLT_MIN, height), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                        ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    if (!open)
+    {
+        ImGui::EndChild();
+        return;
+    }
+    if (cache.dec.lines.empty())
+    {
+        ImGui::TextDisabled("No bytes.");
+        ImGui::EndChild();
+        return;
+    }
+    if (mono) ImGui::PushFont(mono);
+    const float cw = ImGui::CalcTextSize("0").x;
+    const float lh = std::floor(ImGui::GetTextLineHeight() * 1.32f);
+    const float avail = ImGui::GetContentRegionAvail().x;
+    cache.Wrap(std::max(16, (int)(avail / cw)));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float maxX = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x;
+    const ImU32 rule = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.07f));
+    const ImU32 contMark = ImGui::GetColorU32(Alpha(kColAccent, 0.35f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+    ImGuiListClipper clip;
+    clip.Begin((int)cache.rows.size(), lh);
+    while (clip.Step())
+        for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++)
+        {
+            const auto& row = cache.rows[(size_t)r];
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float y = p.y + (lh - ImGui::GetTextLineHeight()) * 0.5f;
+            const float end = DrawSpans(dl, ImVec2(p.x, y), row.spans, maxX, !row.cont);
+            if (row.heading)
+            {
+                const float my = std::floor(p.y + lh * 0.5f) + 0.5f;
+                dl->AddLine(ImVec2(end + cw, my), ImVec2(p.x + avail, my), rule, 1.0f);
+            }
+            if (row.cont) dl->AddRectFilled(ImVec2(p.x - Px(8), p.y + Px(2)), ImVec2(p.x - Px(6), p.y + lh - Px(2)), contMark, Px(1));
+            ImGui::Dummy(ImVec2(avail, lh));
+        }
+    ImGui::PopStyleVar();
+    if (mono) ImGui::PopFont();
+    ImGui::EndChild();
+}
+
+netdecode::Hint HintFor(const NetPacket& p)
+{
+    netdecode::Hint h;
+    h.port = p.remote.port;
+    h.udp = (p.flags & kFlagUdp) != 0;
+    h.plaintext = (p.flags & kFlagTls) != 0;
+    return h;
+}
+
+// Summaries for the packet list, by packet id.
+std::unordered_map<uint64_t, std::vector<netdecode::Span>> g_summaries;
+DecodeCache g_selDecode, g_replyDecode;
 
 // A row of the packet table's "direction" column: arrow pill, coloured by direction.
 void DirectionPill(const NetPacket& p)
@@ -635,10 +826,14 @@ void App::DrawPackets()
                 ImGui::TableNextColumn();
                 if (!event)
                 {
+                    if (g_summaries.size() > 50000) g_summaries.clear();
+                    auto it = g_summaries.find(p.id);
+                    if (it == g_summaries.end()) it = g_summaries.emplace(p.id, netdecode::Summary(p.data, HintFor(p))).first;
                     if (m_mono) ImGui::PushFont(m_mono);
-                    ImGui::PushStyleColor(ImGuiCol_Text, Alpha(ImGui::GetStyleColorVec4(ImGuiCol_Text), 0.78f));
-                    ImGui::TextUnformatted(Printable(p.data, 200).c_str());
-                    ImGui::PopStyleColor();
+                    const ImVec2 at = ImGui::GetCursorScreenPos();
+                    const float w = ImGui::GetContentRegionAvail().x;
+                    DrawSpans(ImGui::GetWindowDrawList(), at, it->second, at.x + w, false);
+                    ImGui::Dummy(ImVec2(w, ImGui::GetTextLineHeight()));
                     if (m_mono) ImGui::PopFont();
                 }
             }
@@ -691,6 +886,12 @@ void App::DrawPackets()
                  neutral);
             ImGui::SameLine();
         }
+        if (!event)
+        {
+            g_selDecode.Set(sel->id, sel->data, HintFor(*sel));
+            Pill(g_selDecode.dec.kind.c_str(), kColAccent);
+            ImGui::SameLine();
+        }
         Pill(ApiName(sel->api), neutral);
         ImGui::SameLine();
         if (sel->flags & kFlagTls) { Pill(ICON_LOCK " TLS plaintext", kColTls); ImGui::SameLine(); }
@@ -707,6 +908,14 @@ void App::DrawPackets()
 
     if (ImGui::BeginTabBar("##pkt"))
     {
+        if (ImGui::BeginTabItem(ICON_TEXT "  Decoded"))
+        {
+            g_selDecode.Set(sel->id, sel->data, HintFor(*sel));
+            const float h = std::max(Px(60), ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
+            DecodedView("##dec", g_selDecode, h, m_mono);
+            if (ImGui::Button(ICON_COPY "  Copy")) ImGui::SetClipboardText(netdecode::PlainText(g_selDecode.dec).c_str());
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem(ICON_GRID "  Hex"))
         {
             const float h = std::max(Px(60), ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing());
@@ -714,31 +923,6 @@ void App::DrawPackets()
             if (ImGui::Button(ICON_COPY "  Copy hex")) ImGui::SetClipboardText(HexLine(sel->data).c_str());
             ImGui::SameLine();
             if (ImGui::Button(ICON_COPY "  Copy text")) ImGui::SetClipboardText(Printable(sel->data, sel->data.size()).c_str());
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(ICON_TEXT "  Text"))
-        {
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0.18f));
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1, 1, 1, 0.06f));
-            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(6));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(10), Px(6)));
-            const float h = std::max(Px(60), ImGui::GetContentRegionAvail().y);
-            const bool open = ImGui::BeginChild("##txt", ImVec2(-FLT_MIN, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
-                                                ImGuiWindowFlags_HorizontalScrollbar);
-            ImGui::PopStyleVar(2);
-            ImGui::PopStyleColor(2);
-            if (open)
-            {
-                if (m_mono) ImGui::PushFont(m_mono);
-                // Lines as sent: keep the line breaks, dot out the other control bytes.
-                std::string t;
-                for (char c : sel->data)
-                    t += (c == '\n' || ((unsigned char)c >= 32 && (unsigned char)c < 127)) ? c : (c == '\r' ? '\0' : '.');
-                t.erase(std::remove(t.begin(), t.end(), '\0'), t.end());
-                ImGui::TextUnformatted(t.c_str(), t.c_str() + t.size());
-                if (m_mono) ImGui::PopFont();
-            }
-            ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(ICON_FORWARD "  Resend"))
@@ -795,7 +979,15 @@ void App::DrawPackets()
                 ImGui::SameLine();
                 ImGui::TextWrapped("%s", status.c_str());
             }
-            if (!reply.empty()) HexDump("##reply", reply, std::max(Px(60), ImGui::GetContentRegionAvail().y), m_mono);
+            if (!reply.empty())
+            {
+                netdecode::Hint rh;
+                rh.port = (uint16_t)m_netPort;
+                rh.udp = m_netProto == 2;
+                rh.plaintext = m_netProto == 1;
+                g_replyDecode.Set(std::hash<std::string>()(reply) ^ ((uint64_t)m_netProto << 62), reply, rh);
+                DecodedView("##reply", g_replyDecode, std::max(Px(60), ImGui::GetContentRegionAvail().y), m_mono);
+            }
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
