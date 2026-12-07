@@ -19,3 +19,6 @@
 
 // The FPS / stats overlay's agent (OverlayHost in src/code/overlay.cpp), same arrangement.
 106 RCDATA "overlay_agent.dll"
+
+// The packet sniffer's agent (NetSniffer in src/code/netsniff.cpp), same arrangement.
+107 RCDATA "net_agent.dll"

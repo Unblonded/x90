@@ -13,6 +13,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "UnityAgent", "agent\UnityAg
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "OverlayAgent", "agent\OverlayAgent.vcxproj", "{D4F9A8C3-6E75-4B4A-9D9C-1B3F4E5A6F71}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "NetAgent", "agent\NetAgent.vcxproj", "{E5A1B9D4-7F86-4C5B-8EAD-2C4F5A6B7C82}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -39,6 +41,10 @@ Global
 		{D4F9A8C3-6E75-4B4A-9D9C-1B3F4E5A6F71}.Debug|x64.Build.0 = Debug|x64
 		{D4F9A8C3-6E75-4B4A-9D9C-1B3F4E5A6F71}.Release|x64.ActiveCfg = Release|x64
 		{D4F9A8C3-6E75-4B4A-9D9C-1B3F4E5A6F71}.Release|x64.Build.0 = Release|x64
+		{E5A1B9D4-7F86-4C5B-8EAD-2C4F5A6B7C82}.Debug|x64.ActiveCfg = Debug|x64
+		{E5A1B9D4-7F86-4C5B-8EAD-2C4F5A6B7C82}.Debug|x64.Build.0 = Debug|x64
+		{E5A1B9D4-7F86-4C5B-8EAD-2C4F5A6B7C82}.Release|x64.ActiveCfg = Release|x64
+		{E5A1B9D4-7F86-4C5B-8EAD-2C4F5A6B7C82}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -90,6 +90,8 @@
     <ClCompile Include="src\app\graph.cpp" />
     <ClCompile Include="src\code\speedhack.cpp" />
     <ClCompile Include="src\app\overlayview.cpp" />
+    <ClCompile Include="src\app\netview.cpp" />
+    <ClCompile Include="src\code\netsniff.cpp" />
     <ClCompile Include="src\app\speedview.cpp" />
     <ClCompile Include="src\code\embedded.cpp" />
     <ClCompile Include="src\code\overlay.cpp" />
@@ -237,6 +239,11 @@
   <ItemGroup>
     <ProjectReference Include="agent\UnityAgent.vcxproj">
       <Project>{C3E8F7B2-5D64-4A3F-8C8B-0A2F3D4E5F60}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+    <ProjectReference Include="agent\NetAgent.vcxproj">
+      <Project>{E5A1B9D4-7F86-4C5B-8EAD-2C4F5A6B7C82}</Project>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>

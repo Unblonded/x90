@@ -28,9 +28,13 @@ function Invoke-Cl($arch, $cmd) {
 }
 
 $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX'
-$src = @('tests\pointerscan_test.cpp', 'src\scan\pointerscan.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp') |
+# symbols.cpp downloads PDBs with netcpp: its sources, headers and the static libcurl come along.
+$netSrc = Get-ChildItem (Join-Path $root 'third_party\netcpp\src') -Filter *.cpp | ForEach-Object { "third_party\netcpp\src\$($_.Name)" }
+$net = "/DCURL_STATICLIB /DWIN32_LEAN_AND_MEAN /I`"$root\third_party\netcpp\include`" /I`"$root\third_party\netcpp\curl\include`""
+$netLibs = "`"$root\third_party\netcpp\curl\lib\Release\libcurl.lib`" ws2_32.lib iphlpapi.lib crypt32.lib secur32.lib bcrypt.lib"
+$src = @('tests\pointerscan_test.cpp', 'src\scan\pointerscan.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp') + $netSrc |
     ForEach-Object { "`"$(Join-Path $root $_)`"" }
-Invoke-Cl 'x64' "cd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:pointerscan_test.exe /link user32.lib advapi32.lib"
+Invoke-Cl 'x64' "cd /d `"$out`" && cl $common $net /I`"$root\src`" $($src -join ' ') /Fe:pointerscan_test.exe /link user32.lib advapi32.lib $netLibs"
 $tt = "`"$(Join-Path $root 'testtarget\main.cpp')`""
 Invoke-Cl 'x64' "cd /d `"$out`" && cl $common $tt /Fo:tt64.obj /Fe:TestTarget64.exe /link user32.lib"
 Invoke-Cl 'x86' "cd /d `"$out`" && cl $common $tt /Fo:tt32.obj /Fe:TestTarget32.exe /link user32.lib"

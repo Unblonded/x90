@@ -16,11 +16,15 @@ $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
 if (-not (Test-Path $vcvars)) { throw 'vcvarsall.bat not found' }
 
 $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX'
-$src = @('tests\scanner_test.cpp', 'src\scan\scanner.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp', 'src\code\bpexpr.cpp') |
+# symbols.cpp downloads PDBs with netcpp: its sources, headers and the static libcurl come along.
+$netSrc = Get-ChildItem (Join-Path $root 'third_party\netcpp\src') -Filter *.cpp | ForEach-Object { "third_party\netcpp\src\$($_.Name)" }
+$net = "/DCURL_STATICLIB /DWIN32_LEAN_AND_MEAN /I`"$root\third_party\netcpp\include`" /I`"$root\third_party\netcpp\curl\include`""
+$netLibs = "`"$root\third_party\netcpp\curl\lib\Release\libcurl.lib`" ws2_32.lib iphlpapi.lib crypt32.lib secur32.lib bcrypt.lib"
+$src = @('tests\scanner_test.cpp', 'src\scan\scanner.cpp', 'src\core\target.cpp', 'src\core\values.cpp', 'src\core\symbols.cpp', 'src\code\bpexpr.cpp') + $netSrc |
     ForEach-Object { "`"$(Join-Path $root $_)`"" }
 $bat = Join-Path $out 'build_scanner_x64.bat'
 # vcvarsall runs vswhere by name: put its folder on PATH, or it prints "'vswhere.exe' is not recognized".
-"@set `"PATH=$(Split-Path $vswhere);%PATH%`"`r`n@call `"$vcvars`" x64 >nul`r`ncd /d `"$out`" && cl $common /I`"$root\src`" $($src -join ' ') /Fe:scanner_test.exe /link user32.lib advapi32.lib`r`n" |
+"@set `"PATH=$(Split-Path $vswhere);%PATH%`"`r`n@call `"$vcvars`" x64 >nul`r`ncd /d `"$out`" && cl $common $net /I`"$root\src`" $($src -join ' ') /Fe:scanner_test.exe /link user32.lib advapi32.lib $netLibs`r`n" |
     Set-Content -Encoding ascii $bat
 # Judge the build by its exit code: with 'Stop', any line on stderr would abort the script here.
 $ErrorActionPreference = 'Continue'

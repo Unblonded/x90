@@ -482,6 +482,9 @@ void App::Detach()
     m_speed.Reset();
     m_speedUi = 1.0f;
     m_overlay.Detach(); // a running overlay stays up in the game; showing the window reconnects to it
+    // The packet sniffer unhooks: nothing would read what it records. The packets stay in the list.
+    if (m_net.Block()) m_net.Stop();
+    m_net.Detach();
     StopUnityFind();
     m_unity.Reset();
     m_strScan.Reset();
@@ -2044,6 +2047,8 @@ void App::Frame()
     if (m_showSpeed) DrawSpeedhack();
     TickOverlay();
     if (m_showOverlay) DrawOverlay();
+    TickPackets();
+    if (m_showPackets) DrawPackets();
     if (m_showUnity) DrawUnity();
     if (m_showStrings) DrawStrings();
     if (m_showCodeFilter) DrawCodeFilter();
@@ -2200,6 +2205,7 @@ void App::DrawMenuBar()
         ImGui::SeparatorText("Game");
         tool(m_showSpeed, kWinSpeed);
         tool(m_showOverlay, kWinOverlay);
+        tool(m_showPackets, kWinPackets);
         DrawInjectMenu();
         ImGui::Separator();
         tool(m_showBreak, kWinBreak);

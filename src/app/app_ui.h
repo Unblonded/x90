@@ -31,6 +31,7 @@ inline const char* const kWinSymbols = ICON_LIST "  Symbols###Symbols";
 inline const char* const kWinStruct = ICON_LAYERS "  Structures###Structures";
 inline const char* const kWinSpeed = ICON_SPEED "  Speedhack###Speedhack";
 inline const char* const kWinOverlay = ICON_MONITOR "  FPS Overlay###FPS Overlay";
+inline const char* const kWinPackets = ICON_LINK "  Packets###Packets";
 inline const char* const kWinGraph = ICON_CHART "  Value Graph###Value Graph";
 inline const char* const kWinUnity = ICON_PACKAGE "  Unity Classes###Unity Classes";
 inline const char* const kWinStrings = ICON_TEXT "  String References###String References";

@@ -5,6 +5,7 @@
 #include "code/cpphook.h"
 #include "code/opcodes.h"
 #include "code/overlay.h"
+#include "code/netsniff.h"
 #include "code/speedhack.h"
 #include "code/unitydump.h"
 #include "ui/hexview.h"
@@ -558,6 +559,34 @@ private:
     int m_ovlMenuKey = 0x2D;                       // VK_INSERT: shows / hides the menu in the game
     void TickOverlay();                            // every frame: follow the agent, push settings
     bool StartOverlayAgent();                      // inject (or reconnect); logs why not
+
+    // Packet sniffer (netview.cpp)
+    void DrawPackets();
+    void TickPackets(); // every frame: follow the agent, push settings, collect packets
+    bool NetMatches(const NetPacket& p, const std::vector<std::string>& words);
+    NetSniffer m_net;
+    HostNames m_netNames;
+    Resender m_netResend;
+    bool m_showPackets = false;
+    bool m_netPaused = false;
+    bool m_netTls = true;    // record Schannel plaintext
+    bool m_netRaw = true;    // record socket data
+    int m_netSnapKb = 64;    // most KB kept per packet
+    char m_netFilter[160] = {};
+    int m_netDir = 0;        // 0 all, 1 sent, 2 received
+    bool m_netEvents = true; // show connects / closes
+    bool m_netOnlyTls = false;
+    bool m_netFollow = true; // keep the newest packet in view
+    uint64_t m_netSel = 0;   // NetPacket::id
+    std::vector<uint32_t> m_netView; // filtered rows: indices into m_net.Packets()
+    size_t m_netViewDone = 0;        // packets looked at so far
+    std::string m_netViewKey;        // the filter the view was built for
+    uint64_t m_netViewFirst = 0;     // id of the first packet then (changes when old ones are dropped)
+    uint64_t m_netResendFor = 0;     // packet the Resend fields were filled for
+    int m_netProto = 0;              // Resender::Proto
+    char m_netHost[256] = {};
+    int m_netPort = 0;
+    bool m_netVerify = false;
 
     // Unity classes (unityview.cpp)
     void DrawUnity();
