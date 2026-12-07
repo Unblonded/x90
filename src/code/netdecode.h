@@ -45,13 +45,15 @@ struct Decoded
 {
     std::string kind; // "HTTP request", "JSON", "WebSocket", "DNS", "TLS", "Text", "Binary", "Empty"
     std::vector<Line> lines;
+    bool forceDecrypted = false; // plaintext was captured from a non-Schannel TLS library
 };
 
 struct Hint
 {
     uint16_t port = 0;      // the remote port
     bool udp = false;
-    bool plaintext = false; // TLS plaintext (from the program's TLS calls), so not a raw TLS record
+    bool plaintext = false;      // TLS plaintext (from the program's TLS calls), so not a raw TLS record
+    bool forceDecrypted = false; // plaintext captured from a non-Schannel TLS library (OpenSSL, BoringSSL)
 };
 
 Decoded Decode(const std::string& data, const Hint& hint);

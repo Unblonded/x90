@@ -437,6 +437,7 @@ netdecode::Hint HintFor(const NetPacket& p)
     h.port = p.remote.port;
     h.udp = (p.flags & kFlagUdp) != 0;
     h.plaintext = (p.flags & kFlagTls) != 0;
+    h.forceDecrypted = (p.flags & kFlagForceDecrypted) != 0;
     return h;
 }
 
@@ -807,7 +808,8 @@ void App::DrawPackets()
                 if (event) ImGui::PopStyleColor();
 
                 ImGui::TableNextColumn();
-                if (p.flags & kFlagTls) Pill(ICON_LOCK " TLS", kColTls);
+                if (p.flags & kFlagForceDecrypted) Pill(ICON_LOCK " Dec", kColTls);
+                else if (p.flags & kFlagTls) Pill(ICON_LOCK " TLS", kColTls);
                 else ImGui::TextDisabled("%s", (p.flags & kFlagUdp) ? "UDP" : "TCP");
 
                 ImGui::TableNextColumn();
@@ -894,7 +896,8 @@ void App::DrawPackets()
         }
         Pill(ApiName(sel->api), neutral);
         ImGui::SameLine();
-        if (sel->flags & kFlagTls) { Pill(ICON_LOCK " TLS plaintext", kColTls); ImGui::SameLine(); }
+        if (sel->flags & kFlagForceDecrypted) { Pill(ICON_LOCK " Decrypted", kColTls); ImGui::SameLine(); }
+        else if (sel->flags & kFlagTls) { Pill(ICON_LOCK " TLS plaintext", kColTls); ImGui::SameLine(); }
         else if (sel->flags & kFlagUdp) { Pill("UDP", neutral); ImGui::SameLine(); }
         ImGui::TextDisabled(" local %s  thread %u  %s", netfmt::Endpoint(sel->local).c_str(), sel->tid, netfmt::Time(sel->time).c_str());
         if (sel->flags & kFlagGuessed)

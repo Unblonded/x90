@@ -1388,7 +1388,15 @@ size_t ByteOffset(const std::string& s, size_t n)
 Decoded Decode(const std::string& d, const Hint& hint)
 {
     Decoded r;
+    r.forceDecrypted = hint.forceDecrypted;
     Out o{ r.lines };
+    if (hint.forceDecrypted)
+    {
+        o.Add(Role::Heading, "DECRYPTED");
+        o.Add(Role::Dim, "  Plaintext captured from the program's TLS library (OpenSSL / BoringSSL).");
+        o.End();
+        o.Blank();
+    }
     Http h;
     DnsMsg dns;
     if (d.empty()) r.kind = "Empty";

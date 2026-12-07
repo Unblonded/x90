@@ -37,7 +37,8 @@ enum Flag : uint8_t
     kFlagUdp = 1u << 1,       // a datagram socket
     kFlagTruncated = 1u << 2, // only the first `snap` bytes are kept (Rec::full has the real size)
     kFlagAsync = 1u << 3,     // an overlapped receive, recorded when it completed
-    kFlagGuessed = 1u << 4,   // TLS: the socket is the one this thread last used (Schannel doesn't say)
+    kFlagGuessed = 1u << 4,        // TLS: the socket is the one this thread last used (Schannel doesn't say)
+    kFlagForceDecrypted = 1u << 5, // plaintext captured from a non-Schannel TLS library (OpenSSL, BoringSSL)
 };
 
 // Rec::api: which function the program called.
@@ -45,13 +46,14 @@ enum Api : uint16_t
 {
     kApiNone, kApiSend, kApiRecv, kApiSendTo, kApiRecvFrom, kApiWSASend, kApiWSARecv, kApiWSASendTo,
     kApiWSARecvFrom, kApiConnect, kApiWSAConnect, kApiCloseSocket, kApiEncryptMessage, kApiDecryptMessage,
+    kApiSSLWrite, kApiSSLRead,
     kApiCount
 };
 inline const char* ApiName(uint16_t a)
 {
     static const char* const n[] = { "?", "send", "recv", "sendto", "recvfrom", "WSASend", "WSARecv", "WSASendTo",
                                      "WSARecvFrom", "connect", "WSAConnect", "closesocket", "EncryptMessage",
-                                     "DecryptMessage" };
+                                     "DecryptMessage", "SSL_write", "SSL_read" };
     return a < kApiCount ? n[a] : "?";
 }
 
@@ -83,7 +85,7 @@ struct Rec
 static_assert(sizeof(Rec) % 8 == 0, "records stay 8-aligned");
 
 // Block::hooked bits
-enum Hooked : uint32_t { kHookedWinsock = 1, kHookedSchannel = 2, kHookedCompletion = 4 };
+enum Hooked : uint32_t { kHookedWinsock = 1, kHookedSchannel = 2, kHookedCompletion = 4, kHookedOpenSSL = 8 };
 
 struct Block
 {
