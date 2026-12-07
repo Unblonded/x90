@@ -303,6 +303,54 @@ void SetUserZoom(float zoom)
     g_userZoom = zoom < 0.5f ? 0.5f : zoom > 3.f ? 3.f : zoom;
 }
 
+static bool g_smoothScroll = true;
+
+void SetSmoothScroll(bool on)
+{
+    g_smoothScroll = on;
+}
+
+void SmoothWheel()
+{
+    // Whole wheel notches (a classic mouse) are taken out of this frame's input and handed back a
+    // piece per frame, easing out over ~0.25 s, so every scrolling window glides instead of jumping.
+    // Fractional deltas (touchpads, free-spinning wheels) are already smooth and pass straight through.
+    static ImVec2 pending(0.f, 0.f);
+    ImGuiContext& g = *GImGui;
+    ImGuiIO& io = g.IO;
+    if (g_smoothScroll)
+    {
+        for (int i = 0; i < g.InputEventsQueue.Size;)
+        {
+            const ImGuiInputEvent& e = g.InputEventsQueue[i];
+            const float x = e.MouseWheel.WheelX, y = e.MouseWheel.WheelY;
+            const bool notch = e.Type == ImGuiInputEventType_MouseWheel && e.MouseWheel.MouseSource == ImGuiMouseSource_Mouse &&
+                               x == std::floor(x) && y == std::floor(y);
+            if (!notch)
+            {
+                i++;
+                continue;
+            }
+            // Turning the wheel the other way drops what is left of the glide.
+            if (x * pending.x < 0.f) pending.x = 0.f;
+            if (y * pending.y < 0.f) pending.y = 0.f;
+            pending.x += x;
+            pending.y += y;
+            g.InputEventsQueue.erase(g.InputEventsQueue.Data + i);
+        }
+    }
+    if (pending.x == 0.f && pending.y == 0.f) return;
+
+    const float dt = io.DeltaTime > 0.f ? ImMin(io.DeltaTime, 0.1f) : 1.f / 60.f;
+    const float k = g_smoothScroll ? 1.f - std::exp(-dt / 0.06f) : 1.f; // off: flush the rest now
+    ImVec2 step(pending.x * k, pending.y * k);
+    if (std::fabs(pending.x - step.x) < 0.004f) step.x = pending.x;
+    if (std::fabs(pending.y - step.y) < 0.004f) step.y = pending.y;
+    pending.x -= step.x;
+    pending.y -= step.y;
+    if (step.x != 0.f || step.y != 0.f) io.AddMouseWheelEvent(step.x, step.y);
+}
+
 void PrepareMain()
 {
     ApplyScale(ViewportScale(ImGui::GetMainViewport()));

@@ -1027,8 +1027,12 @@ void HexView::DrawDisasm(Process& proc)
     // this working while the assembler input box is the active item.
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MouseWheel != 0.f)
     {
-        int steps = m_wheelLines;
-        if (io.MouseWheel > 0) // scroll up: back up whole instructions
+        // Smooth scrolling and touchpads send a notch in small pieces: add them up to whole instructions.
+        m_wheel += io.MouseWheel * m_wheelLines;
+        const int lines = (int)m_wheel;
+        m_wheel -= (float)lines;
+        const int steps = lines < 0 ? -lines : lines;
+        if (lines > 0) // scroll up: back up whole instructions
             for (int i = 0; i < steps; i++) m_top = PrevInstr(proc, m_top);
         else // scroll down: advance past whole instructions
             for (int i = 0; i < steps; i++)

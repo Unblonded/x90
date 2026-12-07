@@ -251,6 +251,7 @@ static void RenderFrame()
         atlasFreed = true;
     }
     ImGui_ImplWin32_NewFrame();
+    Glass::SmoothWheel();
     ImGui::NewFrame();
 
     g_app->Frame();

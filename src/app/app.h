@@ -872,6 +872,7 @@ private:
     int m_reattachDelayMs = 1500;  // wait this long after it starts before attaching
     int m_injectTimeoutSec = 30;   // give up on an injection after this long
     int m_uiZoom = 100;            // percent, on top of the monitor's DPI scale
+    bool m_smoothScroll = true;    // wheel notches glide (Glass::SmoothWheel)
     bool m_showSettings = false;
     int m_settingsPage = 0;
     void DrawSettings();

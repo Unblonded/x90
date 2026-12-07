@@ -39,6 +39,10 @@ void SetOnTopPanels(const std::vector<std::string>& ids);
 void PrepareMain();
 // Extra zoom the user picked (1 = none), on top of the per-monitor DPI scale.
 void SetUserZoom(float zoom);
+// Smooth scrolling: wheel notches glide over a few frames in every window (on by default).
+void SetSmoothScroll(bool on);
+// Call once per frame after the platform backend's NewFrame, before ImGui::NewFrame().
+void SmoothWheel();
 // A font's pixel size at the current scale (use instead of font->FontSize).
 float FontPx(const ImFont* font);
 

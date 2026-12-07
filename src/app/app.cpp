@@ -840,7 +840,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         I("TablePanelHeight", m_tablePanelH, 0, 4000), I("CppOutputHeight", m_cppOutPx, 40, 3000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
-        I("UiZoom", m_uiZoom, 75, 150), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
+        I("UiZoom", m_uiZoom, 75, 150), B("SmoothScroll", m_smoothScroll), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
         I("ChangeFadeMs", *m_hex.ChangeFadeSetting(), 0, 5000),
     };
 }
@@ -975,6 +975,9 @@ void App::DrawSettings()
              "it is sharpest at 100%.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##zoom")) m_uiZoom = 100;
+        ImGui::SeparatorText("Scrolling");
+        ImGui::Checkbox("Smooth scrolling", &m_smoothScroll);
+        hint("Mouse-wheel scrolling glides instead of jumping, in every window. Touchpads are smooth either way.");
         ImGui::SeparatorText("Calculator");
         ImGui::Checkbox("Calculator starts in hex", &m_calcHex);
         break;
@@ -1946,6 +1949,7 @@ void App::Frame()
     PollReattach();
     CheckSettingsChanged();
     Glass::SetUserZoom(m_uiZoom / 100.f);
+    Glass::SetSmoothScroll(m_smoothScroll);
 
     bool wasBusy = m_scanner.Busy();
     m_scanner.Update();
