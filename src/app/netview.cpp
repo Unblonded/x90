@@ -547,7 +547,7 @@ void App::DrawPackets()
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec4 dot = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
         const char* title = "Not capturing";
-        std::string sub = "Start loads a small DLL into " + m_proc.Name() + " that hooks its Winsock and Schannel calls.";
+        std::string sub = "Start loads a small DLL into " + m_proc.Name() + " that hooks its Winsock calls and its TLS (Schannel, OpenSSL).";
         if (st == NetSniffer::State::Stopping) title = "Unhooking...", sub.clear();
         else if (st == NetSniffer::State::Starting) dot = Glass::kAccentHi, title = "Loading into the program...", sub.clear();
         else if (blk && m_netPaused) dot = kColChanged, title = "Paused", sub = "Hooks stay in place; nothing is recorded.";
@@ -587,9 +587,11 @@ void App::DrawPackets()
         {
             // The subtitle gives way to the buttons: cut with "..." when the window is narrow.
             ImGui::SameLine(0, Px(10));
-            const ImVec2 sp = ImGui::GetCursorScreenPos();
-            const float maxX = ImGui::GetWindowPos().x + buttonsX - Px(12);
             const ImVec2 ts = ImGui::CalcTextSize(sub.c_str());
+            // The cursor is at the row's top: centre the text on the row like the title and buttons.
+            ImVec2 sp = ImGui::GetCursorScreenPos();
+            sp.y = std::floor(cy - ts.y * 0.5f);
+            const float maxX = ImGui::GetWindowPos().x + buttonsX - Px(12);
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), sp, ImVec2(maxX, sp.y + ts.y), maxX, maxX, sub.c_str(), nullptr, &ts);
             ImGui::PopStyleColor();

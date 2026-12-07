@@ -53,7 +53,7 @@ struct Hint
     uint16_t port = 0;      // the remote port
     bool udp = false;
     bool plaintext = false;      // TLS plaintext (from the program's TLS calls), so not a raw TLS record
-    bool forceDecrypted = false; // plaintext captured from a non-Schannel TLS library (OpenSSL, BoringSSL)
+    bool forceDecrypted = false; // plaintext from the program's own OpenSSL (SSL_read / SSL_write)
 };
 
 Decoded Decode(const std::string& data, const Hint& hint);

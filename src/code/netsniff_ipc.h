@@ -38,7 +38,7 @@ enum Flag : uint8_t
     kFlagTruncated = 1u << 2, // only the first `snap` bytes are kept (Rec::full has the real size)
     kFlagAsync = 1u << 3,     // an overlapped receive, recorded when it completed
     kFlagGuessed = 1u << 4,        // TLS: the socket is the one this thread last used (Schannel doesn't say)
-    kFlagForceDecrypted = 1u << 5, // plaintext captured from a non-Schannel TLS library (OpenSSL, BoringSSL)
+    kFlagForceDecrypted = 1u << 5, // plaintext from the program's own OpenSSL (SSL_read / SSL_write)
 };
 
 // Rec::api: which function the program called.

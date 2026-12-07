@@ -1393,7 +1393,7 @@ Decoded Decode(const std::string& d, const Hint& hint)
     if (hint.forceDecrypted)
     {
         o.Add(Role::Heading, "DECRYPTED");
-        o.Add(Role::Dim, "  Plaintext captured from the program's TLS library (OpenSSL / BoringSSL).");
+        o.Add(Role::Dim, "  plaintext from the program's own OpenSSL, before encryption / after decryption");
         o.End();
         o.Blank();
     }

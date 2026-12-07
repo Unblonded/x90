@@ -22,6 +22,7 @@
 #include <windows.h>
 #define SECURITY_WIN32
 #include <sspi.h>
+#include <psapi.h>
 
 #include <Zydis/Zydis.h>
 
@@ -555,11 +556,17 @@ NtRemoveFn o_NtRemove;
 NtRemoveExFn o_NtRemoveEx;
 NtWorkFn o_NtWork;
 
-// OpenSSL / BoringSSL / LibreSSL: int SSL_write(SSL*, const void*, int), int SSL_read(SSL*, void*, int)
-using SslWriteFn = int(*)(void*, const void*, int);
-using SslReadFn = int(*)(void*, void*, int);
+// OpenSSL / LibreSSL: SSL_write / SSL_read, and the _ex forms OpenSSL 1.1.1+ also exports.
+using SslWriteFn = int (*)(void*, const void*, int);
+using SslReadFn = int (*)(void*, void*, int);
+using SslWriteExFn = int (*)(void*, const void*, size_t, size_t*);
+using SslReadExFn = int (*)(void*, void*, size_t, size_t*);
+using SslGetFdFn = int (*)(const void*);
 SslWriteFn o_SSL_write;
 SslReadFn o_SSL_read;
+SslWriteExFn o_SSL_write_ex;
+SslReadExFn o_SSL_read_ex;
+SslGetFdFn g_SSL_get_fd; // not hooked: asks a connection for its socket
 
 int WSAAPI Hk_send(SOCKET s, const char* buf, int len, int flags)
 {
@@ -872,24 +879,38 @@ SECURITY_STATUS SEC_ENTRY Hk_Decrypt(PCtxtHandle ctx, PSecBufferDesc desc, ULONG
     return r;
 }
 
-// ------------------------------------------------------------------------------- OpenSSL / BoringSSL hooks
-// These don't use the Depth guard: the encrypted send/recv inside SSL_write/SSL_read is still recorded
-// as raw socket data (when enabled), so both the plaintext and the ciphertext are visible, matching
-// how Schannel hooks work (EncryptMessage and send are separate calls).
+// ------------------------------------------------------------------------------- OpenSSL hooks
+// The plaintext of a program's own OpenSSL (curl, Python, many games). No Depth guard: the encrypted
+// send / recv inside SSL_write / SSL_read is still recorded as socket data, as with Schannel.
+// SSL_read and SSL_read_ex don't call each other (both use an internal function), so nothing is
+// recorded twice.
+
+void RecordSsl(uint8_t kind, uint16_t api, void* ssl, const void* buf, size_t n)
+{
+    KeepError keep;
+    // The connection's own socket when it has one (a socket BIO); else this thread's last socket.
+    uint8_t flags = kFlagTls | kFlagForceDecrypted;
+    SOCKET s = 0;
+    if (g_SSL_get_fd)
+    {
+        const int fd = g_SSL_get_fd(ssl);
+        if (fd > 0) s = (SOCKET)(uintptr_t)(unsigned)fd;
+    }
+    if (!s && t_lastSocket)
+    {
+        s = t_lastSocket;
+        flags |= kFlagGuessed;
+    }
+    SockInfo i = s ? Info(s) : SockInfo{};
+    Piece p{ buf, n };
+    Write(kind, flags, api, s, (uint64_t)ssl, i.local, i.remote, &p, 1, n);
+}
 
 int Hk_SSL_write(void* ssl, const void* buf, int num)
 {
     Inflight in;
     const int r = o_SSL_write(ssl, buf, num);
-    if (r > 0 && Capturing() && g_block->tls)
-    {
-        KeepError keep;
-        Piece p{ buf, (size_t)r };
-        uint8_t flags = kFlagTls | kFlagForceDecrypted | kFlagGuessed;
-        SOCKET s = t_lastSocket;
-        SockInfo i = s ? Info(s) : SockInfo{};
-        Write(kSend, flags, kApiSSLWrite, s, (uint64_t)ssl, i.local, i.remote, &p, 1, (size_t)r);
-    }
+    if (r > 0 && Capturing() && g_block->tls) RecordSsl(kSend, kApiSSLWrite, ssl, buf, (size_t)r);
     return r;
 }
 
@@ -897,21 +918,71 @@ int Hk_SSL_read(void* ssl, void* buf, int num)
 {
     Inflight in;
     const int r = o_SSL_read(ssl, buf, num);
-    if (r > 0 && Capturing() && g_block->tls)
-    {
-        KeepError keep;
-        Piece p{ buf, (size_t)r };
-        uint8_t flags = kFlagTls | kFlagForceDecrypted | kFlagGuessed;
-        SOCKET s = t_lastSocket;
-        SockInfo i = s ? Info(s) : SockInfo{};
-        Write(kRecv, flags, kApiSSLRead, s, (uint64_t)ssl, i.local, i.remote, &p, 1, (size_t)r);
-    }
+    if (r > 0 && Capturing() && g_block->tls) RecordSsl(kRecv, kApiSSLRead, ssl, buf, (size_t)r);
     return r;
 }
 
-// SSL hooks are separate from g_hooks[]: the DLL name varies by OpenSSL version.
-Hook g_sslWrite{ nullptr, "SSL_write", (void*)&Hk_SSL_write, (void**)&o_SSL_write };
-Hook g_sslRead{ nullptr, "SSL_read", (void*)&Hk_SSL_read, (void**)&o_SSL_read };
+int Hk_SSL_write_ex(void* ssl, const void* buf, size_t num, size_t* written)
+{
+    Inflight in;
+    const int r = o_SSL_write_ex(ssl, buf, num, written);
+    if (r == 1 && written && *written && Capturing() && g_block->tls) RecordSsl(kSend, kApiSSLWrite, ssl, buf, *written);
+    return r;
+}
+
+int Hk_SSL_read_ex(void* ssl, void* buf, size_t num, size_t* readbytes)
+{
+    Inflight in;
+    const int r = o_SSL_read_ex(ssl, buf, num, readbytes);
+    if (r == 1 && readbytes && *readbytes && Capturing() && g_block->tls) RecordSsl(kRecv, kApiSSLRead, ssl, buf, *readbytes);
+    return r;
+}
+
+// Apart from g_hooks: the DLL is found by what it exports (libssl-3-x64.dll, libssl-1_1.dll, a
+// renamed copy next to a game...). The first module exporting SSL_write and SSL_read is hooked.
+Hook g_ssl[] = {
+    { nullptr, "SSL_write", (void*)&Hk_SSL_write, (void**)&o_SSL_write },
+    { nullptr, "SSL_read", (void*)&Hk_SSL_read, (void**)&o_SSL_read },
+    { nullptr, "SSL_write_ex", (void*)&Hk_SSL_write_ex, (void**)&o_SSL_write_ex },
+    { nullptr, "SSL_read_ex", (void*)&Hk_SSL_read_ex, (void**)&o_SSL_read_ex },
+};
+HMODULE g_sslModule = nullptr;
+char g_sslName[MAX_PATH] = {};
+std::string g_sslNote; // why a hook didn't go in
+
+// A loaded OpenSSL-like module, or null.
+HMODULE FindSsl()
+{
+    HMODULE mods[1024];
+    DWORD bytes = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &bytes)) return nullptr;
+    for (DWORD i = 0; i < std::min<DWORD>(bytes / sizeof(HMODULE), 1024); i++)
+        if (mods[i] != g_self && GetProcAddress(mods[i], "SSL_write") && GetProcAddress(mods[i], "SSL_read") &&
+            GetProcAddress(mods[i], "SSL_CTX_new"))
+            return mods[i];
+    return nullptr;
+}
+
+// Hooks OpenSSL once a module with it is loaded; each function is tried once (a failure leaves a note).
+void InstallSsl()
+{
+    if (g_sslModule) return;
+    HMODULE m = FindSsl();
+    if (!m) return;
+    g_sslModule = m;
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(m, path, MAX_PATH);
+    const char* base = strrchr(path, '\\');
+    strncpy_s(g_sslName, base ? base + 1 : path, _TRUNCATE);
+    g_SSL_get_fd = (SslGetFdFn)GetProcAddress(m, "SSL_get_fd");
+    for (Hook& h : g_ssl)
+    {
+        h.module = g_sslName;
+        if (h.target || !GetProcAddress(m, h.name)) continue; // still in from before; _ex is 1.1.1+ only
+        const std::string err = Install(h);
+        if (!err.empty()) g_sslNote += (g_sslNote.empty() ? "" : ", ") + std::string(h.name) + ": " + err;
+    }
+}
 
 // ------------------------------------------------------------------------------- completion hooks
 struct IoStatus
@@ -1005,13 +1076,8 @@ void InstallAll()
     bool missing = false;
     for (const Hook& h : g_hooks) missing |= !h.target && GetModuleHandleA(h.module);
 
-    // Check for OpenSSL / BoringSSL / LibreSSL DLLs (the name varies by version).
-    static const char* const sslDlls[] = { "libssl-3.dll", "libssl-1_1-x64.dll", "libssl-1_1.dll", "ssleay32.dll" };
-    const char* sslMod = nullptr;
-    if (!g_sslWrite.target || !g_sslRead.target)
-        for (const char* mod : sslDlls)
-            if (GetModuleHandleA(mod)) { sslMod = mod; missing = true; break; }
-
+    // OpenSSL: looked for until a module with it shows up.
+    if (!g_sslModule && FindSsl()) missing = true;
     if (!missing) return;
 
     // Other threads keep running: the jmp goes in with one aligned 8-byte store where the function is
@@ -1037,20 +1103,20 @@ void InstallAll()
             status += (status.empty() ? "" : ", ") + g_notes[i];
     }
 
-    // Install SSL hooks from whichever OpenSSL-flavour DLL is loaded.
-    if (sslMod)
-    {
-        if (!g_sslWrite.target) { g_sslWrite.module = sslMod; Install(g_sslWrite); }
-        if (!g_sslRead.target) { g_sslRead.module = sslMod; Install(g_sslRead); }
-    }
-    if (g_sslWrite.target) { count++; hooked |= kHookedOpenSSL; }
-    if (g_sslRead.target) { count++; hooked |= kHookedOpenSSL; }
+    InstallSsl();
+    for (const Hook& h : g_ssl)
+        if (h.target)
+        {
+            count++;
+            hooked |= kHookedOpenSSL;
+        }
+    if (!g_sslNote.empty()) status += (status.empty() ? "" : ", ") + g_sslNote;
 
     g_block->hooked = hooked;
     g_block->hookCount = count;
     std::string line = (hooked & kHookedWinsock) ? "Winsock" : "Winsock not loaded yet";
     if (hooked & kHookedSchannel) line += ", Schannel";
-    if (hooked & kHookedOpenSSL) line += ", OpenSSL";
+    if (hooked & kHookedOpenSSL) line += std::string(", OpenSSL (") + g_sslName + ")";
     if (hooked & kHookedCompletion) line += ", completion ports";
     if (!status.empty()) line += " (not hooked: " + status + ")";
     strncpy_s(g_block->status, line.c_str(), _TRUNCATE);
@@ -1093,8 +1159,9 @@ DWORD WINAPI Main(LPVOID)
         // then (they still read the settings).
         bool clean = true;
         for (Hook& h : g_hooks) clean &= Uninstall(h);
-        clean &= Uninstall(g_sslWrite);
-        clean &= Uninstall(g_sslRead);
+        for (Hook& h : g_ssl) clean &= Uninstall(h);
+        g_sslModule = nullptr; // looked for again on the next start
+        g_sslNote.clear();
         g_unhooked = true;
         AcquireSRWLockExclusive(&g_pendLock);
         g_pending.clear();
