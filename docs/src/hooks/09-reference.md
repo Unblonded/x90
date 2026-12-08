@@ -76,7 +76,7 @@ Watch() names                      32 per build, 31 characters each
 One Print()                        2047 characters
 Output between two x90 frames      64 KB (more is dropped, with a note)
 OnRun params                       4095 characters
-Script GUI controls                48 per script
+Script GUI controls                192 per script
 GUI label                          47 characters
 Combo items text                   127 characters in total
 Keep<T> entries                    256 per script, 256 KB in total

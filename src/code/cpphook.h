@@ -39,7 +39,10 @@ public:
     ~CppHook() { Release(); }
     uint32_t Channel() const { return m_channel; }
 
-    bool Available(std::string& whyNot) const; // is a C++ compiler (cl.exe via vswhere) reachable? Never blocks.
+    // Is a C++ compiler reachable: Visual C++ (cl.exe, found through vswhere), else the built-in one once
+    // it's set up (toolchain.h)? Never blocks. `whyNot` starts with kNoCompiler when there's none.
+    bool Available(std::string& whyNot) const;
+    static constexpr const char* kNoCompiler = "No C++ compiler";
     static void WarmUp();    // start looking for the compiler in the background (x90 calls it at startup)
     static bool Searching(); // the first search hasn't finished yet
     // The compiler's own header folders (MSVC, then the Windows SDK's ucrt / um / shared / winrt),
@@ -115,7 +118,8 @@ private:
     std::string m_buildDir;
     int m_build = 0;
     mutable std::string m_envBlock; // VAR=VAL\0...\0 from vcvars, reused for every build
-    mutable std::string m_clPath;   // full path to cl.exe
+    mutable std::string m_clPath;   // full path to cl.exe (or the built-in clang-cl.exe)
+    mutable std::string m_clangFlags; // the built-in clang-cl: what it needs on top of cl's command line ("" for cl)
 
     std::thread m_thread;
     std::atomic<bool> m_busy{ false };

@@ -4,10 +4,12 @@
 #   .\build.ps1 -Debug         # Debug
 #   .\build.ps1 -Clean         # rebuild from scratch
 #   .\build.ps1 -Run           # build, then start x90
+#   .\build.ps1 -NoCompiler    # leave out the built-in C++ compiler (x90.exe ~60 MB smaller; needs Visual C++)
 param(
     [switch]$Debug,
     [switch]$Clean,
-    [switch]$Run
+    [switch]$Run,
+    [switch]$NoCompiler
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -26,6 +28,19 @@ if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio with "Deskt
 $exe = Join-Path $root "bin\$config\x90.exe"
 $running = Get-Process x90 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
 if ($running) { Write-Warning "x90 is running from bin\${config}: close it first or the link step fails (LNK1104)." }
+
+# The built-in C++ compiler (clang-cl + lld-link), packed into x90.exe: downloaded from the LLVM release
+# and packed once (tools\pack_llvm.py, Python 3.14+), then reused.
+$pack = Join-Path $root 'third_party\llvm\llvm.pack'
+$packed = (Test-Path $pack) -and (Get-Item $pack).Length -gt 0
+if ($NoCompiler) {
+    if ($packed) { Write-Host 'Leaving out the built-in compiler (-NoCompiler)' -ForegroundColor Yellow }
+    & python (Join-Path $root 'tools\pack_llvm.py') --stub
+} elseif (-not $packed) {
+    Write-Host 'Packing the built-in C++ compiler (once)' -ForegroundColor Cyan
+    & python (Join-Path $root 'tools\pack_llvm.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Packing the compiler failed: see above, or build with -NoCompiler.' }
+}
 
 $target = if ($Clean) { 'Rebuild' } else { 'Build' }
 Write-Host "Building $config with $msbuild" -ForegroundColor Cyan

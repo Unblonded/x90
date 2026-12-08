@@ -121,6 +121,7 @@
     <ClCompile Include="src\code\patches.cpp" />
     <ClCompile Include="src\code\detour.cpp" />
     <ClCompile Include="src\code\cpphook.cpp" />
+    <ClCompile Include="src\code\toolchain.cpp" />
     <ClCompile Include="src\code\opcodes.cpp" />
     <ClCompile Include="src\code\hookdocs.cpp" />
     <ClCompile Include="src\code\onlinedocs.cpp" />
@@ -210,6 +211,7 @@
     <ClInclude Include="src\code\patches.h" />
     <ClInclude Include="src\code\detour.h" />
     <ClInclude Include="src\code\cpphook.h" />
+    <ClInclude Include="src\code\toolchain.h" />
     <ClInclude Include="src\code\cpphook_ipc.h" />
     <ClInclude Include="src\code\disasm.h" />
     <ClInclude Include="src\code\memhook.h" />
@@ -263,4 +265,11 @@
     <Image Include="res\app.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!-- res\app.rc embeds the built-in C++ compiler from third_party\llvm\llvm.pack (tools\pack_llvm.py, run by
+       build.ps1). Without it the build still works: an empty pack is written, and x90 then needs Visual C++. -->
+  <Target Name="X90LlvmPackStub" BeforeTargets="ResourceCompile" Condition="!Exists('$(ProjectDir)third_party\llvm\llvm.pack')">
+    <MakeDir Directories="$(ProjectDir)third_party\llvm" />
+    <Touch Files="$(ProjectDir)third_party\llvm\llvm.pack" AlwaysCreate="true" />
+    <Message Importance="high" Text="x90: no built-in compiler packed (run tools\pack_llvm.py, or build.ps1)." />
+  </Target>
 </Project>

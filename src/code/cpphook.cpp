@@ -1,5 +1,6 @@
 #include "code/cpphook.h"
 #include "code/embedded.h"
+#include "code/toolchain.h"
 #include "core/paths.h"
 #include "core/strutil.h"
 
@@ -248,7 +249,7 @@ std::string CppHook::SystemIncludeDirs()
     if (vc.empty())
     {
         WarmUp();
-        return {};
+        return toolchain::IncludeDirs(); // the built-in compiler's, if it's set up
     }
     std::lock_guard<std::mutex> lock(m);
     if (cachedFor != vc)
@@ -290,10 +291,15 @@ bool CppHook::FindCompiler(std::string& vcvars, bool wait) const
 bool CppHook::Available(std::string& whyNot) const
 {
     std::string vc;
-    if (FindCompiler(vc)) return true;
-    whyNot = Searching() ? "Looking for the Visual C++ compiler..."
-                         : "No Visual C++ compiler was found. Install the free Visual Studio Build Tools with the "
-                           "\"Desktop development with C++\" workload, then try again (no restart of x90 needed).";
+    if (FindCompiler(vc) || toolchain::Ready()) return true;
+    if (Searching()) whyNot = "Looking for the Visual C++ compiler...";
+    else if (toolchain::Packed())
+        whyNot = std::string(kNoCompiler) + " yet. x90 can set up its own: a one-time download of Microsoft's C++ "
+                 "runtime and Windows SDK (about " + std::to_string(toolchain::kDownloadMB) + " MB). Or install the "
+                 "free Visual Studio Build Tools (\"Desktop development with C++\").";
+    else
+        whyNot = std::string(kNoCompiler) + " was found. Install the free Visual Studio Build Tools with the "
+                 "\"Desktop development with C++\" workload, then try again (no restart of x90 needed).";
     return false;
 }
 
@@ -302,7 +308,30 @@ bool CppHook::EnsureEnv(std::string& error) const
     if (!m_envBlock.empty() && !m_clPath.empty()) return true;
 
     std::string vcvars;
-    if (!FindCompiler(vcvars, true)) { error = "No Visual C++ compiler (cl.exe) was found."; return false; }
+    if (!FindCompiler(vcvars, true))
+    {
+        // No Visual C++: the built-in clang-cl, with Microsoft's runtime and SDK from the one-time download.
+        if (!toolchain::Ready())
+        {
+            error = std::string(kNoCompiler) + (toolchain::Packed() ? " yet: set up the built-in one (or install Visual Studio Build Tools)."
+                                                                    : " was found (no Visual C++ cl.exe).");
+            return false;
+        }
+        std::string cl, env, msvc;
+        if (!toolchain::Prepare(cl, env, msvc, error)) return false;
+        // Tell clang which Visual C++ the runtime's headers are from (14.52.x -> _MSC_VER 1952), print
+        // messages without the source excerpt (the editor marks the line), and keep the warnings cl's /W3
+        // gives: clang's -Wall adds unused-function / -constant ones, and memhook.h's volatile counters.
+        const size_t dot = msvc.find('.');
+        const int minor = dot == std::string::npos ? 50 : atoi(msvc.c_str() + dot + 1);
+        m_clangFlags = "-fms-compatibility-version=19." + std::to_string(minor) +
+                       " /clang:-fno-caret-diagnostics -Wno-deprecated-volatile -Wno-unused-const-variable"
+                       " -Wno-unused-function -Wno-unused-private-field ";
+        m_clPath = cl;
+        m_envBlock.swap(env);
+        return true;
+    }
+    m_clangFlags.clear();
 
     // Run vcvars once and capture the resulting environment, so later builds skip it entirely.
     char comspec[MAX_PATH]; if (!GetEnvironmentVariableA("ComSpec", comspec, MAX_PATH)) strcpy_s(comspec, "cmd.exe");
@@ -479,6 +508,11 @@ std::string TidyLog(const std::string& raw)
         if (line.rfind("user_", 0) == 0 && line.find(".cpp") != std::string::npos && line.find('(') == std::string::npos)
             continue; // cl echoes the source file name
         if (line.find("Creating library") != std::string::npos) continue;
+        // clang's extras: "In file included from user_7.cpp:3:", "2 warnings generated."
+        if (line.rfind("In file included from ", 0) == 0) continue;
+        if (line.size() > 11 && line.compare(line.size() - 11, 11, " generated.") == 0 &&
+            (line.find(" warning") != std::string::npos || line.find(" error") != std::string::npos))
+            continue;
         if (line.rfind("user_", 0) == 0)
         {
             size_t open = line.find(".cpp(");
@@ -559,7 +593,7 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
         if (l.size() < 4 || _stricmp(l.c_str() + l.size() - 4, ".lib") != 0) l += ".lib";
         libs += " \"" + l + "\"";
     }
-    std::string args = "/nologo /LD /std:c++20 /EHsc /O1 /MT " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs + " /DMEMHOOK_CHANNEL=" +
+    std::string args = (m_clangFlags.empty() ? std::string() : "-fuse-ld=lld " + m_clangFlags) + "/nologo /LD /std:c++20 /EHsc /O1 /MT " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs + " /DMEMHOOK_CHANNEL=" +
                        std::to_string(m_channel) + " \"" + cpp + "\" "
                        "/Fe:\"" + dll + "\" /Fo:\"user_" + std::to_string(n) + ".obj\" "
                        "/link /INCREMENTAL:NO" + libPaths + libs;
@@ -581,10 +615,11 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     dllPath = m_buildDir + "\\" + dll;
     if (GetFileAttributesA(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
-        if (log.find("LNK2019") != std::string::npos || log.find("LNK2001") != std::string::npos)
+        if (log.find("LNK2019") != std::string::npos || log.find("LNK2001") != std::string::npos ||
+            log.find("undefined symbol") != std::string::npos)
             log += "\nAn unresolved external means a library is missing: add it in Settings > Scripts, or write\n"
                    "#pragma comment(lib, \"name.lib\") in the code (put your .lib files in %APPDATA%\\x90\\lib).\n";
-        else if (log.find("C1083") != std::string::npos)
+        else if (log.find("C1083") != std::string::npos || log.find("' file not found") != std::string::npos)
             log += "\nA header wasn't found: put it in %APPDATA%\\x90\\include, or add its folder in Settings > Scripts.\n";
         if (log.empty()) log = "The compiler produced no DLL.";
         return false;
@@ -614,7 +649,7 @@ bool CppHook::CheckSyntax(const std::string& source, std::string& output, std::s
     const BuildOptions opt = GetBuildOptions();
     std::string incs;
     for (const std::string& d : SplitList(Narrow(DataDir()) + "\\include;" + opt.includeDirs, false)) incs += " /I\"" + d + "\"";
-    const std::string args = "/nologo /Zs /std:c++20 /EHsc " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs +
+    const std::string args = m_clangFlags + "/nologo /Zs /std:c++20 /EHsc " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs +
                              " /DMEMHOOK_CHANNEL=" + std::to_string(m_channel) + " \"" + file + "\"";
     output.clear();
     return RunExe(m_clPath, args, m_buildDir, m_envBlock, output, kCheckMs) != kTimedOut; // stuck: no diagnostics this time
@@ -674,21 +709,30 @@ std::vector<CppLinter::Diag> CppLinter::ParseOutput(const std::string& output, c
         std::string line = output.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
         start = nl == std::string::npos ? output.size() : nl + 1;
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        // path(12): error C2065: ...   path(12,5): warning C4244: ...   path(3): fatal error C1083: ...
-        size_t kind = std::string::npos;
+        // cl:    path(12): error C2065: ...   path(12,5): warning C4244: ...   path(3): fatal error C1083: ...
+        // clang: path(12,5): error: use of undeclared identifier 'hp'
+        size_t kind = std::string::npos, kindLen = 0;
         bool error = true;
-        for (const char* k : { "): fatal error ", "): error ", "): warning " })
-            if ((kind = line.find(k)) != std::string::npos)
+        for (const char* k : { "): fatal error", "): error", "): warning" })
+        {
+            const size_t at = line.find(k);
+            const size_t len = strlen(k);
+            if (at != std::string::npos && at + len < line.size() && (line[at + len] == ' ' || line[at + len] == ':'))
             {
+                kind = at;
+                kindLen = len;
                 error = strstr(k, "warning") == nullptr;
                 break;
             }
+        }
         if (kind == std::string::npos) continue;
         const size_t open = line.rfind('(', kind);
         if (open == std::string::npos) continue;
         const std::string path = line.substr(0, open);
         const int at = atoi(line.c_str() + open + 1);
-        std::string text = line.substr(line.find(error ? "error " : "warning ", kind) + (error ? 6 : 8));
+        size_t from = kind + kindLen;
+        while (from < line.size() && (line[from] == ':' || line[from] == ' ')) from++;
+        std::string text = line.substr(from);
         const size_t slash = path.find_last_of("\\/");
         const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
         Diag d;

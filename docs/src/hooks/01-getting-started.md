@@ -37,7 +37,9 @@ Pressing F5 again builds a *new* DLL and switches every hook to it while the gam
 Each build has its own globals. Use [[Keep<T>("name")]] for values that must survive a rebuild.
 
 ### What you need
-- The free **Visual Studio Build Tools** with the *Desktop development with C++* workload (x90 finds `cl.exe` with `vswhere`; no restart needed after installing).
+- A C++ compiler. Either one works:
+  - **Visual C++**, from Visual Studio or the free **Build Tools** with the *Desktop development with C++* workload. x90 finds `cl.exe` with `vswhere`, and you don't need to restart x90 after installing. When it's installed, x90 always uses it.
+  - **x90's built-in compiler** (clang-cl and lld-link, inside x90.exe). It needs Microsoft's C++ runtime and the Windows SDK, which you download once with *Accept and set up* (about 255 MB, kept in `%APPDATA%\x90\toolchain`). It doesn't install anything or need admin rights.
 - A **64-bit** game. C++ hooks are not available for 32-bit (WOW64) processes.
 
 ### Example

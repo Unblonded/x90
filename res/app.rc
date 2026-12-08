@@ -22,3 +22,7 @@
 
 // The packet sniffer's agent (NetSniffer in src/code/netsniff.cpp), same arrangement.
 107 RCDATA "net_agent.dll"
+
+// The built-in C++ compiler (clang-cl + lld-link, LLVM's Apache-2.0 WITH LLVM-exception license), packed
+// by tools/pack_llvm.py (src/code/toolchain.cpp unpacks it). Empty in a build made without it.
+108 RCDATA "../third_party/llvm/llvm.pack"

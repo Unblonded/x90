@@ -5,6 +5,7 @@
 #include "code/decompiler.h"
 #include "code/disasm.h"
 #include "code/embedded.h"
+#include "code/toolchain.h"
 #include "core/paths.h"
 #include <shellapi.h>
 #include "ui/glass.h"
@@ -1189,6 +1190,17 @@ void App::DrawSettings()
             }
             ImGui::PopID();
         };
+        ImGui::SeparatorText("Compiler");
+        {
+            std::string why;
+            if (m_cpp && m_cpp->Available(why) && !toolchain::Ready())
+                note("Visual C++ (Visual Studio / Build Tools) is installed: scripts are compiled with it.");
+            else if (CppHook::Searching()) ImGui::TextDisabled("Looking for the Visual C++ compiler...");
+            else DrawCompilerSetup();
+            if (toolchain::Ready())
+                note("Visual C++ is used instead whenever it's installed. Remove the built-in compiler by deleting\n"
+                     "%APPDATA%\\x90\\toolchain.");
+        }
         ImGui::SeparatorText("Headers");
         note("#include <Windows.h> and the rest of the Windows SDK and C++ standard library just work.\n"
              "Your own headers: drop them in the x90 include folder, or list their folders below.");
@@ -5714,6 +5726,65 @@ void App::CppPoll()
     if (m_cppSaveAt != 0 && ImGui::GetTime() >= m_cppSaveAt) CppSaveSource();
 }
 
+// No C++ compiler: set up the built-in one (license, then the one-time download with its progress), or
+// where to get Visual Studio's. Shared by the C++ Hooks window and the cheat table's C++ entries.
+void App::DrawCompilerSetup()
+{
+    if (!toolchain::Packed())
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
+        ImGui::TextWrapped(ICON_WARNING "  No C++ compiler was found. Install the free Visual Studio Build Tools with the "
+                           "\"Desktop development with C++\" workload (no restart of x90 needed).");
+        ImGui::PopStyleColor();
+        ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
+        return;
+    }
+    if (toolchain::Ready())
+    {
+        ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.6f, 1.0f), ICON_CHECK "  The C++ compiler is set up.");
+        return;
+    }
+    const toolchain::Status st = toolchain::GetStatus();
+    if (st.working)
+    {
+        ImGui::TextUnformatted("Setting up the C++ compiler:");
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", st.stage.c_str());
+        char overlay[64] = "";
+        float frac = -1.0f * (float)ImGui::GetTime(); // no byte count for this stage: indeterminate
+        if (st.total)
+        {
+            frac = (float)((double)st.done / (double)st.total);
+            snprintf(overlay, sizeof(overlay), "%llu / %llu MB", (unsigned long long)(st.done >> 20),
+                     (unsigned long long)(st.total >> 20));
+        }
+        ImGui::ProgressBar(frac, ImVec2(-Px(90), 0), overlay);
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) toolchain::Cancel();
+        return;
+    }
+    ImGui::TextWrapped("No C++ compiler yet. x90 has one built in (clang); to compile it needs Microsoft's C++ "
+                       "runtime and the Windows SDK: a one-time download of about %d MB from Microsoft (about %d MB "
+                       "on disk, in %%APPDATA%%\\x90\\toolchain). Nothing is installed and no admin rights are needed.",
+                       toolchain::kDownloadMB, toolchain::kDiskMB);
+    ImGui::TextUnformatted("Those files come under Microsoft's license:");
+    ImGui::SameLine();
+    ImGui::TextLinkOpenURL("Visual Studio Build Tools license", toolchain::kLicenseUrl);
+    if (st.failed)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
+        ImGui::TextWrapped(ICON_WARNING "  %s", st.error.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (ImGui::Button(st.failed ? ICON_REFRESH "  Accept and try again" : ICON_CHECK "  Accept and set up"))
+        toolchain::StartSetup();
+    ImGui::SetItemTooltip("Agree to the license above and download the files (they're checked against Microsoft's checksums).");
+    ImGui::SameLine();
+    ImGui::TextDisabled("or");
+    ImGui::SameLine();
+    ImGui::TextLinkOpenURL("install Visual Studio Build Tools", CppHook::kBuildToolsUrl);
+}
+
 void App::DrawCppHooks()
 {
     CppLoadSource();
@@ -5727,10 +5798,8 @@ void App::DrawCppHooks()
         ImGui::TextDisabled("%s", whyNot.c_str());
     else if (!whyNot.empty())
     {
-        ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
-        ImGui::TextWrapped(ICON_WARNING "  %s", whyNot.c_str());
-        ImGui::PopStyleColor();
-        ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
+        DrawCompilerSetup();
+        ImGui::Separator();
     }
 
     DrawCppTabBar();

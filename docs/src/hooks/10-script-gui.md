@@ -29,10 +29,10 @@ order          the order they were first created
 value          the initial value goes in once per game run; after that it is the user's
 rebuild (F5)   controls and their values stay; your new code finds them by label
 removed code   the control stays until the game restarts (it just stops doing anything)
-limit          48 controls per script; labels up to 47 characters
+limit          192 controls per script; labels up to 47 characters
 ```
 
-If all 48 are in use, a new control isn't added (its function returns a default value) and the output says so once.
+If all 192 are in use, a new control isn't added (its function returns a default value) and the output says so once.
 
 ### Example
 ```cpp

@@ -31,7 +31,7 @@ x90 adds a hint to the last two:
 Other messages before compiling:
 
 ```text
-No Visual C++ compiler was found       install VS Build Tools, "Desktop development with C++"
+No C++ compiler yet                    press "Accept and set up" (built-in compiler), or install VS Build Tools
 Looking for the Visual C++ compiler... the first build after starting x90 finds it (a second)
 A build is already running.            wait for the current F5 to finish
 The compiler produced no DLL.          cl.exe failed without a message (antivirus? disk full?)

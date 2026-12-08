@@ -34,7 +34,8 @@ std::vector<HookDoc> Build()
         "HOOK(\"game.exe+1A2B30\") {\n"
         "    Watch(\"hp\", Mem<int>(ctx.rbx + 0x18));\n"
         "}\n",
-        "You need the free Visual Studio Build Tools (\"Desktop development with C++\") for the compiler. "
+        "The compiler is Visual C++ when Visual Studio or its Build Tools are installed; without them x90 uses its "
+        "own (clang, built in) after a one-time download of Microsoft's C++ runtime and Windows SDK. "
         "Hooks work in 64-bit games only.");
     Add(v, G, "Your first hook", "start tutorial steps find instruction right click", "",
         "From a value in memory to code that changes it, step by step.",
@@ -533,8 +534,10 @@ std::vector<HookDoc> Build()
         "  C2143 missing ';'              the line above the one reported\n"
         "  C2672 no matching function     Mem / Read / Write without <type>: Mem<int>(...)\n"
         "  C2440 cannot convert           a pointer passed where uint64_t is expected: cast it\n\n"
-        "\"No C++ compiler\" means the Visual Studio Build Tools aren't installed: install them with "
-        "\"Desktop development with C++\" and restart x90.",
+        "\"No C++ compiler\" means neither Visual C++ nor x90's built-in compiler is set up: press \"Accept and "
+        "set up\" under it (a one-time download), or install the Visual Studio Build Tools with \"Desktop "
+        "development with C++\". The built-in compiler (clang) words its errors differently: \"use of "
+        "undeclared identifier\" instead of C2065, and so on.",
         "", "Code written for the old OnCall(site, Regs* r) API has to move into HOOK blocks with ctx instead of r.");
     Add(v, T, "\"HOOK on line N is not hooked\"", "not hooked string literal macro",
         "", "x90 couldn't find this HOOK's address in the source text.",

@@ -51,6 +51,7 @@
     <ClCompile Include="src\code\patches.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\code\detour.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\code\cpphook.cpp"><Filter>src\code</Filter></ClCompile>
+    <ClCompile Include="src\code\toolchain.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\code\opcodes.cpp"><Filter>src\code</Filter></ClCompile>
     <ClCompile Include="src\code\hookdocs.cpp">
       <Filter>src\code</Filter>
@@ -97,6 +98,7 @@
     <ClInclude Include="src\code\patches.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\detour.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\cpphook.h"><Filter>src\code</Filter></ClInclude>
+    <ClInclude Include="src\code\toolchain.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\cpphook_ipc.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\disasm.h"><Filter>src\code</Filter></ClInclude>
     <ClInclude Include="src\code\codefilter.h"><Filter>src\code</Filter></ClInclude>

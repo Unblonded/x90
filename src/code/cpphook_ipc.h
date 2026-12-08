@@ -19,7 +19,7 @@
 namespace cpphookipc
 {
 constexpr uint32_t kMagic = 0x4b48504a;   // 'JPHK'
-constexpr uint32_t kVersion = 9;
+constexpr uint32_t kVersion = 10;
 constexpr uint32_t kArgsMax = 4096;
 constexpr uint32_t kLogMax = 1u << 16;
 constexpr uint32_t kMaxSites = 16;         // HOOK()s per script
@@ -62,7 +62,7 @@ struct GuiWidget
     char text[128];      // text/header display, combo items
 };
 
-constexpr uint32_t kMaxGui = 48;
+constexpr uint32_t kMaxGui = 192; // a full trainer (one hook, every feature as a control) needs well over 100
 
 // GuiWidget::flags
 constexpr uint8_t kGuiFlagInit = 1; // the script's initial value is in; from then on the value is the user's (even 0)
@@ -125,7 +125,7 @@ struct Block
     GuiWidget gui[kMaxGui];
 };
 
-// "Local\\x90_cpphook9_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
+// "Local\\x90_cpphook10_<pid>" for the C++ Hooks window (channel 0), "..._<pid>_<channel>" for each
 // cheat-table script, so every script has its own block and DLL. Both sides derive the same name.
 // The layout version is in the name, so a target still holding an older block never gets mixed up.
 // No CRT calls: the injected DLL also uses this before its C runtime is up.
@@ -140,7 +140,7 @@ inline void MappingName(uint32_t pid, uint32_t channel, wchar_t* out, size_t cou
         do { d[k++] = (wchar_t)(L'0' + v % 10); v /= 10; } while (v && k < 10);
         while (k) put(d[--k]);
     };
-    for (const wchar_t* p = L"Local\\x90_cpphook9_"; *p; p++) put(*p);
+    for (const wchar_t* p = L"Local\\x90_cpphook10_"; *p; p++) put(*p);
     num(pid);
     if (channel) { put(L'_'); num(channel); }
     out[n] = 0;

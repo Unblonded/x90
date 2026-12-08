@@ -138,6 +138,7 @@ private:
     void OpenDetours(uint64_t entry);        // Decompile window, Detours tab, entry selected
     void InstallCaveAt(uint64_t entry);      // one-click trampoline with the recommended size
     void DrawCppHooks();                     // the "C++ Hooks" window: compile, inject, run live C++
+    void DrawCompilerSetup();                // no compiler: set up the built-in one, or get Build Tools
     void OpenCppHooks(uint64_t entry);       // open it with a HOOK at `entry` added to the code
     void DrawAobScan();
     void DrawAobScanTab();

@@ -4,6 +4,7 @@
 #include "core/strutil.h"
 #include "app/app_ui.h"
 #include "code/cpphook.h"
+#include "code/toolchain.h"
 #include "scan/aobscan.h"
 #include "ui/ui.h"
 #include "misc/cpp/imgui_stdlib.h"
@@ -1200,11 +1201,18 @@ void App::TableRows(std::vector<CtEntry>& v, int depth)
 
         // Value / status
         ImGui::TableNextColumn();
-        if (e.kind == CtKind::Cpp && e.status.rfind("No Visual C++ compiler", 0) == 0)
+        if (e.kind == CtKind::Cpp && e.status.rfind(CppHook::kNoCompiler, 0) == 0 && !toolchain::Ready())
         {
-            // The one error the user fixes outside x90: link straight to the installer.
-            ImGui::TextLinkOpenURL(ICON_WARNING " Get Build Tools", CppHook::kBuildToolsUrl);
+            // No compiler: one click to set up the built-in one (or get Visual Studio's).
+            if (ImGui::TextLink(ICON_WARNING " Set up the C++ compiler")) ImGui::OpenPopup("##compilersetup");
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.status.c_str());
+            if (ImGui::BeginPopup("##compilersetup"))
+            {
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Px(480));
+                DrawCompilerSetup();
+                ImGui::PopTextWrapPos();
+                ImGui::EndPopup();
+            }
         }
         else if (!e.status.empty())
         {
@@ -1954,14 +1962,10 @@ void App::TableScriptBody(CtEntry& e, bool window)
         {
             ImGui::SameLine();
             ImGui::TextDisabled(e.active ? "Switch it off to edit. Switching on rebuilds when the code changed."
-                                         : "Needs Visual Studio's C++ compiler. Print() output shows below.");
+                                         : "Print() output shows below.");
         }
         std::string whyNot;
-        if (!e.active && !m_cpp->Available(whyNot) && !CppHook::Searching())
-        {
-            ImGui::SameLine();
-            ImGui::TextLinkOpenURL(ICON_WARNING " Not installed - download Build Tools", CppHook::kBuildToolsUrl);
-        }
+        if (!e.active && !m_cpp->Available(whyNot) && !CppHook::Searching()) DrawCompilerSetup();
     }
 
     if (e.kind == CtKind::Cpp && e.cpp) DrawCppWatches(*e.cpp);

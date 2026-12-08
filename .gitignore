@@ -28,3 +28,6 @@ Release/
 # netcpp's prebuilt static libcurl (see third_party/netcpp/build_libcurl.ps1), not build output
 !third_party/netcpp/curl/lib/Release/
 !third_party/netcpp/curl/lib/Debug/
+
+# The compiler packed into x90.exe (tools/pack_llvm.py): built locally, never committed
+third_party/llvm/
