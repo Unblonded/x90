@@ -1916,7 +1916,7 @@ void App::Background()
     // Frame() keeps frozen values written; while nothing is drawn (minimized, or covered by a
     // fullscreen game) do it here, so a freeze holds while you play.
     const uint64_t now = GetTickCount64();
-    if (now - m_lastFrameTick > 50 && now - m_lastBackgroundWatch >= 15)
+    if (now - m_lastFrameTick > 20 && now - m_lastBackgroundWatch >= 15)
     {
         m_lastBackgroundWatch = now;
         UpdateWatches();

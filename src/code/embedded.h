@@ -1,5 +1,7 @@
 #pragma once
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // --- Injection method selection ---
 enum class InjectMethod
@@ -51,3 +53,6 @@ void* MapSharedBlock(const wchar_t* name, size_t size, void*& mapping, bool& cre
 
 // Text embedded in x90.exe as an RCDATA resource (res/app.rc), "" if missing.
 std::string ResourceText(int resourceId);
+
+// An RCDATA resource's bytes, unpacked if the build compressed it (tools/pack_res.ps1). False if missing.
+bool ResourceBytes(int resourceId, std::vector<uint8_t>& out);

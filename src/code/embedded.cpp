@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <compressapi.h>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
@@ -12,6 +13,8 @@
 #include "code/pattern.h"
 #include "core/paths.h"
 #include "core/target.h"
+
+#pragma comment(lib, "cabinet.lib")
 
 // ---------------------------------------------------------------------------
 // EmbeddedDllPath — extract agent DLLs from resources
@@ -28,15 +31,14 @@ bool EmbeddedDllPath(int resourceId, const wchar_t* besideExe, const wchar_t* st
     path = dir + besideExe;
     if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
 
-    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(resourceId), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
-    HGLOBAL h = res ? LoadResource(nullptr, res) : nullptr;
-    const uint8_t* data = h ? (const uint8_t*)LockResource(h) : nullptr;
-    const DWORD size = res ? SizeofResource(nullptr, res) : 0;
-    if (!data || !size)
+    std::vector<uint8_t> bytes;
+    if (!ResourceBytes(resourceId, bytes) || bytes.empty())
     {
         error = WideToUtf8(besideExe) + " is missing (not next to x90.exe and not embedded in it).";
         return false;
     }
+    const uint8_t* data = bytes.data();
+    const DWORD size = (DWORD)bytes.size();
 
     uint64_t hash = 1469598103934665603ull; // FNV-1a
     for (DWORD i = 0; i < size; i++) hash = (hash ^ data[i]) * 1099511628211ull;
@@ -62,7 +64,7 @@ bool EmbeddedDllPath(int resourceId, const wchar_t* besideExe, const wchar_t* st
     if (!ok)
     {
         DeleteFileW(partPath.c_str());
-        error = "Could not write an agent DLL to the temp folder (error " + std::to_string(GetLastError()) + ").";
+        error = "Could not write an agent DLL to " + WideToUtf8(outDir.c_str()) + " (error " + std::to_string(GetLastError()) + ").";
         return false;
     }
     return true;
@@ -1011,8 +1013,33 @@ void* MapSharedBlock(const wchar_t* name, size_t size, void*& mapping, bool& cre
 
 std::string ResourceText(int resourceId)
 {
+    std::vector<uint8_t> data;
+    return ResourceBytes(resourceId, data) ? std::string(data.begin(), data.end()) : std::string();
+}
+
+bool ResourceBytes(int resourceId, std::vector<uint8_t>& out)
+{
+    out.clear();
     HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(resourceId), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
     HGLOBAL h = res ? LoadResource(nullptr, res) : nullptr;
-    const char* data = h ? (const char*)LockResource(h) : nullptr;
-    return data ? std::string(data, SizeofResource(nullptr, res)) : std::string();
+    const uint8_t* data = h ? (const uint8_t*)LockResource(h) : nullptr;
+    const DWORD size = res ? SizeofResource(nullptr, res) : 0;
+    if (!data || !size) return false;
+    // tools/pack_res.ps1: "X90Z", u64 original size, one cabinet.dll LZMS buffer.
+    if (size < 12 || memcmp(data, "X90Z", 4) != 0)
+    {
+        out.assign(data, data + size);
+        return true;
+    }
+    uint64_t raw = 0;
+    memcpy(&raw, data + 4, 8);
+    if (raw > (1ull << 30)) return false;
+    out.resize((size_t)raw);
+    DECOMPRESSOR_HANDLE dec = nullptr;
+    SIZE_T got = 0;
+    const bool ok = CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dec) &&
+                    Decompress(dec, data + 12, size - 12, out.data(), out.size(), &got) && got == raw;
+    if (dec) CloseDecompressor(dec);
+    if (!ok) out.clear();
+    return ok;
 }

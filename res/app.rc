@@ -2,23 +2,25 @@
 // Resource ID 1 is also what the window class loads (see main.cpp).
 1 ICON "app.ico"
 
-// The VEH debugger's agent DLL, so a release is a single exe (see VehTracer::InjectAgent). The
-// build puts veh_agent.dll in the output folder first and passes that folder to rc as an include path.
+// Everything below is embedded LZMS-compressed (<name>.lz, written by tools/pack_res.ps1 before rc runs,
+// into a folder passed to rc as an include path) and unpacked by ResourceBytes (src/code/embedded.cpp).
+
+// The VEH debugger's agent DLL, so a release is a single exe (see VehTracer::InjectAgent).
 // ID 101, type RCDATA (10), as used in vehtracer.cpp.
-101 RCDATA "veh_agent.dll"
+101 RCDATA "veh_agent.dll.lz"
 
 // The Unity class dumper's agent (UnityDumper in src/code/unitydump.cpp), same arrangement.
-102 RCDATA "unity_agent.dll"
+102 RCDATA "unity_agent.dll.lz"
 
 // The monospace font (hex, code, addresses): Monaspace Argon, SIL Open Font License (OFL-Monaspace.txt).
-103 RCDATA "MonaspaceArgonFrozen-Regular.ttf"
+103 RCDATA "MonaspaceArgonFrozen-Regular.ttf.lz"
 
 // The headers a C++ hook's code includes (CppHook writes them next to it before compiling).
-104 RCDATA "../src/code/cpphook_ipc.h"
-105 RCDATA "../src/code/memhook.h"
+104 RCDATA "cpphook_ipc.h.lz"
+105 RCDATA "memhook.h.lz"
 
 // The FPS / stats overlay's agent (OverlayHost in src/code/overlay.cpp), same arrangement.
-106 RCDATA "overlay_agent.dll"
+106 RCDATA "overlay_agent.dll.lz"
 
 // The packet sniffer's agent (NetSniffer in src/code/netsniff.cpp), same arrangement.
-107 RCDATA "net_agent.dll"
+107 RCDATA "net_agent.dll.lz"

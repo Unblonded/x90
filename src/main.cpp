@@ -9,6 +9,7 @@
 #include "ui/glass.h"
 #include "ui/icons.h"
 #include "core/paths.h"
+#include "code/embedded.h"
 
 #include <d3d11.h>
 #include <dcomp.h>
@@ -224,6 +225,19 @@ static bool g_inFrame = false;    // a frame is being built (WndProc must not st
 static bool g_inSizeMove = false; // the user is dragging the window's edge or caption
 static HICON g_bigIcon = nullptr, g_smallIcon = nullptr; // x90's icon, also on popped-out panels
 constexpr UINT_PTR kSizeMoveTimer = 1;
+// Idle throttle: draw every vsync for a moment after any input, otherwise at kIdleFrameMs. Freezes,
+// hotkeys and graph sampling run in App::Background() at their own rate either way.
+constexpr uint64_t kActiveMs = 1000, kIdleFrameMs = 50;
+static uint64_t g_lastInput = 0, g_lastRender = 0;
+
+static bool IsInputMessage(UINT m)
+{
+    return (m >= WM_KEYFIRST && m <= WM_KEYLAST) || (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) ||
+           (m >= WM_NCMOUSEMOVE && m <= WM_NCXBUTTONDBLCLK) || m == WM_MOUSELEAVE || m == WM_NCMOUSELEAVE ||
+           m == WM_SIZE || m == WM_MOVE || m == WM_ACTIVATE || m == WM_SETFOCUS || m == WM_KILLFOCUS ||
+           m == WM_DPICHANGED || m == WM_DROPFILES || m == WM_SHOWWINDOW || m == WM_INPUTLANGCHANGE ||
+           m == WM_IME_COMPOSITION || m == WM_SETCURSOR;
+}
 
 // One frame: apply a pending resize, build the UI, present. Called by the main loop, and from WndProc
 // while Windows runs its own modal loop for a drag (sizing or moving the window), which would
@@ -232,6 +246,7 @@ static void RenderFrame()
 {
     if (!g_app || g_inFrame) return;
     g_inFrame = true;
+    g_lastRender = GetTickCount64();
     ImGuiIO& io = ImGui::GetIO();
     if (g_resizeWidth != 0 && g_resizeHeight != 0)
     {
@@ -279,6 +294,7 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     // Custom caption: the client area extends to the top edge and the UI's menu bar acts as the
     // title bar. These run before ImGui so a click on the maximize button never reaches it.
+    if (IsInputMessage(msg)) g_lastInput = GetTickCount64();
     switch (msg)
     {
     case WM_NCCALCSIZE:
@@ -676,15 +692,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     mono.OversampleH = 3;
     mono.OversampleV = 2;
     mono.RasterizerMultiply = 1.05f;
-    // Monaspace Argon (SIL OFL, res/OFL-Monaspace.txt) ships inside the exe. The read-only resource
-    // stays mapped for the process's life, so the atlas borrows it instead of copying it.
-    if (HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(103), MAKEINTRESOURCEW(10) /*RT_RCDATA*/))
-        if (HGLOBAL h = LoadResource(nullptr, r))
+    // Monaspace Argon (SIL OFL, res/OFL-Monaspace.txt) ships compressed inside the exe. The atlas owns
+    // the unpacked copy and frees it once built (ClearInputData in RenderFrame).
+    {
+        std::vector<uint8_t> ttf;
+        if (ResourceBytes(103 /*res/app.rc*/, ttf) && !ttf.empty())
         {
-            ImFontConfig cfg = mono;
-            cfg.FontDataOwnedByAtlas = false;
-            monoFont = io.Fonts->AddFontFromMemoryTTF(LockResource(h), (int)SizeofResource(nullptr, r), monoSize, &cfg);
+            void* copy = IM_ALLOC(ttf.size());
+            memcpy(copy, ttf.data(), ttf.size());
+            monoFont = io.Fonts->AddFontFromMemoryTTF(copy, (int)ttf.size(), monoSize, &mono);
         }
+    }
     // Fallbacks: the Windows monospace fonts.
     const char* monoPaths[] = { "C:\\Windows\\Fonts\\CascadiaCode.ttf", "C:\\Windows\\Fonts\\CascadiaMono.ttf",
                                 "C:\\Windows\\Fonts\\consola.ttf" };
@@ -818,6 +836,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE))
         {
+            // Popped-out panels have ImGui's own window procedure: note their input here.
+            if (IsInputMessage(msg.message)) g_lastInput = GetTickCount64();
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) done = true;
@@ -831,6 +851,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             continue;
         }
         g_swapChainOccluded = false;
+
+        // Nothing touched for a while: redraw at the idle rate, waking at once for input and every
+        // 15 ms for Background() (which keeps freezes written between frames).
+        const uint64_t now = GetTickCount64();
+        if (now - g_lastInput >= kActiveMs && now - g_lastRender < kIdleFrameMs)
+        {
+            const DWORD wait = (DWORD)std::min<uint64_t>(15, kIdleFrameMs - (now - g_lastRender));
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, wait, QS_ALLINPUT);
+            continue;
+        }
         RenderFrame();
     }
     app.FlushPendingSaves(); // edits typed in the last second before closing

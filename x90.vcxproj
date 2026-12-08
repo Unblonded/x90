@@ -55,8 +55,9 @@
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;comdlg32.lib;$(ProjectDir)third_party\netcpp\curl\lib\$(Configuration)\libcurl.lib;ws2_32.lib;iphlpapi.lib;crypt32.lib;secur32.lib;bcrypt.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <ResourceCompile>
-      <!-- res\app.rc embeds veh_agent.dll and unity_agent.dll from the output folder (built first via the ProjectReference below). -->
-      <AdditionalIncludeDirectories>$(OutDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- res\app.rc embeds the agent DLLs (built first via the ProjectReferences below), the font and the hook
+           headers as LZMS-compressed .lz files that the PackResources target writes to $(IntDir)res. -->
+      <AdditionalIncludeDirectories>$(IntDir)res;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -69,7 +70,8 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
-      <Optimization>MaxSpeed</Optimization>
+      <!-- Size over speed (about 0.5 MB smaller): almost all of x90 is UI. The scan code opts back in below. -->
+      <Optimization>MinSpace</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -98,16 +100,16 @@
     <ClCompile Include="src\code\overlay.cpp" />
     <ClCompile Include="src\code\unitydump.cpp" />
     <ClCompile Include="src\app\unityview.cpp" />
-    <ClCompile Include="src\scan\strrefs.cpp" />
+    <ClCompile Include="src\scan\strrefs.cpp"><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
     <ClCompile Include="src\app\stringsview.cpp" />
     <ClCompile Include="src\app\hotkeys.cpp" />
     <ClCompile Include="src\app\cheattable.cpp" />
     <ClCompile Include="src\app\tableview.cpp" />
     <!--@CPP@-->
     <ClCompile Include="src\ui\hexview.cpp" />
-    <ClCompile Include="src\core\target.cpp" />
-    <ClCompile Include="src\scan\scanner.cpp" />
-    <ClCompile Include="src\core\values.cpp" />
+    <ClCompile Include="src\core\target.cpp"><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
+    <ClCompile Include="src\scan\scanner.cpp"><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
+    <ClCompile Include="src\core\values.cpp"><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
     <ClCompile Include="src\core\symbols.cpp" />
     <ClCompile Include="src\code\tracer.cpp" />
     <ClCompile Include="src\code\breakdbg.cpp" />
@@ -129,8 +131,8 @@
     <ClCompile Include="src\app\docsview.cpp" />
     <ClCompile Include="src\app\codeassist.cpp" />
     <ClCompile Include="src\code\asmline.cpp" />
-    <ClCompile Include="src\scan\pointerscan.cpp" />
-    <ClCompile Include="src\scan\aobscan.cpp" />
+    <ClCompile Include="src\scan\pointerscan.cpp"><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
+    <ClCompile Include="src\scan\aobscan.cpp"><Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization></ClCompile>
     <ClCompile Include="src\ui\glass.cpp" />
     <ClCompile Include="src\ui\syntax.cpp" />
     <ClCompile Include="third_party\zydis\src\Decoder.c" />
@@ -265,4 +267,12 @@
     <Image Include="res\app.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!-- Compress what res\app.rc embeds (about 3.6 MB -> 1.4 MB). x90 unpacks it with the same codec at run time. -->
+  <ItemGroup>
+    <PackedResource Include="$(OutDir)veh_agent.dll;$(OutDir)unity_agent.dll;$(OutDir)overlay_agent.dll;$(OutDir)net_agent.dll" />
+    <PackedResource Include="res\MonaspaceArgonFrozen-Regular.ttf;src\code\cpphook_ipc.h;src\code\memhook.h" />
+  </ItemGroup>
+  <Target Name="PackResources" BeforeTargets="ResourceCompile">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\pack_res.ps1&quot; -Dest &quot;$(IntDir)res&quot; -Files &quot;@(PackedResource->'%(FullPath)')&quot;" />
+  </Target>
 </Project>
