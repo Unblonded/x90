@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <vector>
 #include "code/pattern.h"
+#include "core/paths.h"
 #include "core/target.h"
 
 // ---------------------------------------------------------------------------
@@ -39,9 +40,7 @@ bool EmbeddedDllPath(int resourceId, const wchar_t* besideExe, const wchar_t* st
 
     uint64_t hash = 1469598103934665603ull; // FNV-1a
     for (DWORD i = 0; i < size; i++) hash = (hash ^ data[i]) * 1099511628211ull;
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring outDir = std::wstring(tmp) + L"x90";
+    std::wstring outDir = DataDir() + L"\\agents";
     CreateDirectoryW(outDir.c_str(), nullptr);
     wchar_t name[96];
     swprintf(name, 96, L"\\%s_%016llx.dll", stem, (unsigned long long)hash);

@@ -2,6 +2,7 @@
 #include "code/embedded.h"
 #include "code/unity_ipc.h"
 #include "app/structs.h"
+#include "core/paths.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -238,14 +239,12 @@ void UnityDumper::Run(DWORD pid)
     if (!Connect(pid, error)) return fail(error);
     auto* b = (Block*)m_block;
 
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring dir = std::wstring(tmp) + L"x90";
+    std::wstring dir = DataDir() + L"\\unity";
     CreateDirectoryW(dir.c_str(), nullptr);
     wchar_t file[96];
     swprintf(file, 96, L"\\unity_%lu_%llu.txt", pid, (unsigned long long)GetTickCount64());
     std::wstring out = dir + file;
-    if (out.size() >= 520) return fail("The temp folder path is too long.");
+    if (out.size() >= 520) return fail("The x90 data folder path is too long.");
     wcscpy_s(b->outPath, out.c_str());
     b->cancel = 0;
     b->progress = 0;

@@ -1,5 +1,6 @@
 #include "scan/scanner.h"
 #include "core/parallel.h"
+#include "core/paths.h"
 
 #include <algorithm>
 #include <bit>
@@ -609,9 +610,11 @@ bool ResultStore::Open(bool useFile, uint64_t maxBytes, std::string& error)
 {
     if (useFile)
     {
-        wchar_t dir[MAX_PATH + 1], path[MAX_PATH + 1];
-        DWORD n = GetTempPathW(MAX_PATH + 1, dir);
-        if (n && n <= MAX_PATH && GetTempFileNameW(dir, L"mes", 0, path))
+        // In %APPDATA%\x90\scans, deleted when the scan is closed (and by Windows if x90 is killed).
+        const std::wstring dir = DataDir() + L"\\scans";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        wchar_t path[MAX_PATH + 1];
+        if (dir.size() < MAX_PATH - 14 && GetTempFileNameW(dir.c_str(), L"mes", 0, path))
         {
             // TEMPORARY: the cache manager keeps it in RAM while there is room rather than flushing it.
             m_file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,

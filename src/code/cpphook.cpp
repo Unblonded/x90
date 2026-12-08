@@ -662,10 +662,10 @@ bool CppHook::CheckSyntax(const std::string& source, std::string& output, std::s
     if (!EnsureEnv(output)) return false;
     if (m_buildDir.empty())
     {
-        char tmp[MAX_PATH];
-        GetTempPathA(MAX_PATH, tmp);
-        CreateDirectoryA((std::string(tmp) + "memedit_cpphook").c_str(), nullptr);
-        m_buildDir = std::string(tmp) + "memedit_cpphook\\check_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(m_channel);
+        // The editor's live error check: a scratch folder per x90 and editor, under builds\.check.
+        CreateDirectoryA(BuildsRoot().c_str(), nullptr);
+        CreateDirectoryA((BuildsRoot() + "\\.check").c_str(), nullptr);
+        m_buildDir = BuildsRoot() + "\\.check\\" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(m_channel);
         CreateDirectoryA(m_buildDir.c_str(), nullptr);
     }
     // This x90's headers (the folder is per process, so writing them once is enough).
@@ -695,6 +695,13 @@ CppLinter::CppLinter() : m_hook(g_lintChannel++) {}
 CppLinter::~CppLinter()
 {
     if (m_thread.joinable()) m_thread.join();
+    // Its scratch folder in builds\.check.
+    const std::string dir = m_hook.BuildDir();
+    if (!dir.empty() && dir.find("\\.check\\") != std::string::npos)
+    {
+        for (const char* f : { "\\check.cpp", "\\memhook.h", "\\cpphook_ipc.h" }) DeleteFileA((dir + f).c_str());
+        RemoveDirectoryA(dir.c_str());
+    }
 }
 
 void CppLinter::Update(const std::string& source, unsigned idleMs)
