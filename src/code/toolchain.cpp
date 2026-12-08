@@ -29,7 +29,6 @@ namespace toolchain
 {
 namespace
 {
-constexpr int kPackResource = 108; // res/app.rc
 
 // Visual Studio's package feed: the channel names the current manifest of every package.
 const char* const kChannels[] = { "https://aka.ms/vs/18/stable/channel", "https://aka.ms/vs/17/release/channel" };
@@ -438,49 +437,31 @@ bool ReadReady(std::string& msvc, std::string& sdk)
     return !msvc.empty() && !sdk.empty();
 }
 
-// ------------------------------------------------------------------------------------ the packed LLVM
-struct PackView
-{
-    const unsigned char* data = nullptr;
-    size_t size = 0;
-    std::string version;
-    size_t filesAt = 0; // offset of the file count
-};
+// ----------------------------------------------------------------------------------------- the LLVM pack
+// clang-cl + lld-link + clang's headers, packed by tools/pack_llvm.py and published as an asset of the
+// toolchain-llvm-<version> release on x90's GitHub (so x90.exe itself stays small). Checked against this
+// SHA-256 before it's used: a new pack means new values here.
+constexpr const char* kLlvmVersion = "23.1.7";
+constexpr const char* kLlvmPackUrl = "https://github.com/Unblonded/x90/releases/download/toolchain-llvm-23.1.7/llvm.pack";
+constexpr const char* kLlvmPackSha256 = "f03d3bbeef1df1c17fa4a92bba1ff577f6ed7f1c6bb48916433203843afd0a0c";
+constexpr uint64_t kLlvmPackSize = 64109334;
 
-const PackView& Pack()
-{
-    static const PackView view = [] {
-        PackView v;
-        HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(kPackResource), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
-        HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
-        const unsigned char* d = g ? (const unsigned char*)LockResource(g) : nullptr;
-        const size_t n = r ? SizeofResource(nullptr, r) : 0;
-        if (!d || n < 16 || memcmp(d, "X90LLVM1", 8) != 0) return v;
-        uint32_t vl;
-        memcpy(&vl, d + 8, 4);
-        if (12 + (size_t)vl + 4 > n) return v;
-        v.data = d;
-        v.size = n;
-        v.version.assign((const char*)d + 12, vl);
-        v.filesAt = 12 + vl;
-        return v;
-    }();
-    return view;
-}
+std::wstring LlvmDir() { return Root() + L"\\llvm-" + Widen(kLlvmVersion); }
+bool LlvmReady() { return Exists(LlvmDir() + L"\\bin\\clang-cl.exe") && Exists(LlvmDir() + L"\\complete"); }
 
-std::wstring LlvmDir() { return Root() + L"\\llvm-" + Widen(Pack().version); }
-
-// Unpacks the compiler (once per LLVM version; older versions' folders are removed).
-bool UnpackLlvm(std::string& error)
+// Unpacks a downloaded pack into LlvmDir() (older versions' folders are removed).
+bool UnpackLlvm(const std::string& pack, std::string& error)
 {
-    const PackView& pk = Pack();
-    if (!pk.data) { error = "This build of x90 doesn't include the compiler."; return false; }
     const std::wstring dir = LlvmDir();
-    if (Exists(dir + L"\\bin\\clang-cl.exe") && Exists(dir + L"\\complete")) return true;
-
-    static std::mutex unpacking; // two scripts building at once: one unpacks, the other waits
-    std::lock_guard<std::mutex> lock(unpacking);
-    if (Exists(dir + L"\\bin\\clang-cl.exe") && Exists(dir + L"\\complete")) return true;
+    const unsigned char* p = (const unsigned char*)pack.data();
+    const unsigned char* end = p + pack.size();
+    uint32_t vl = 0;
+    if (pack.size() < 16 || memcmp(p, "X90LLVM1", 8) != 0 || (memcpy(&vl, p + 8, 4), 12 + (size_t)vl + 4 > pack.size()))
+    {
+        error = "The compiler download is damaged.";
+        return false;
+    }
+    p += 12 + vl;
 
     MakeDirs(Root());
     const std::wstring tmp = dir + L".unpacking";
@@ -491,8 +472,6 @@ bool UnpackLlvm(std::string& error)
         error = "Windows' decompressor (cabinet.dll) isn't available.";
         return false;
     }
-    const unsigned char* p = pk.data + pk.filesAt;
-    const unsigned char* end = pk.data + pk.size;
     uint32_t count;
     memcpy(&count, p, 4);
     p += 4;
@@ -530,7 +509,7 @@ bool UnpackLlvm(std::string& error)
     CloseDecompressor(dec);
     if (!ok)
     {
-        error = "The compiler packed into x90.exe is damaged.";
+        error = "The compiler download is damaged.";
         RemoveTree(tmp);
         return false;
     }
@@ -727,11 +706,32 @@ void Setup()
     const std::wstring dl = work + L"\\files";
     MakeDirs(dl);
 
-    // 1. The compiler itself, from x90.exe.
-    SetStage("Unpacking the compiler");
-    std::string err;
-    if (!UnpackLlvm(err)) throw std::runtime_error(err);
-    CheckCancel();
+    // 1. The compiler itself (clang-cl + lld-link), from x90's GitHub release.
+    if (!LlvmReady())
+    {
+        Payload pack;
+        pack.url = kLlvmPackUrl;
+        pack.sha256 = kLlvmPackSha256;
+        pack.name = std::string("llvm-") + kLlvmVersion + ".pack";
+        pack.size = kLlvmPackSize;
+        SetStage("Downloading the compiler", pack.size);
+        FetchAll({ pack }, dl);
+        SetStage("Unpacking the compiler");
+        std::string data, err;
+        if (!ReadAll(dl + L"\\" + Widen(pack.name), data)) throw std::runtime_error("couldn't read the compiler download");
+        if (!UnpackLlvm(data, err)) throw std::runtime_error(err);
+        DeleteFileW((dl + L"\\" + Widen(pack.name)).c_str());
+        CheckCancel();
+    }
+    // Microsoft's part already there (only the compiler was new): done.
+    {
+        std::string msvc, sdk;
+        if (ReadReady(msvc, sdk))
+        {
+            RemoveTree(work);
+            return;
+        }
+    }
 
     // 2. Which packages: the manifest of the current Visual Studio release.
     SetStage("Reading Microsoft's package list");
@@ -925,8 +925,7 @@ std::wstring Root()
     return root;
 }
 
-bool Packed() { return Pack().data != nullptr; }
-std::string PackedVersion() { return Pack().version; }
+std::string LlvmVersion() { return kLlvmVersion; }
 
 bool Ready()
 {
@@ -936,7 +935,7 @@ bool Ready()
     const ULONGLONG at = g_readyAt.load();
     if (at == 0 || now - at > 2000)
     {
-        ready = Packed() && Exists(ReadyFile());
+        ready = LlvmReady() && Exists(ReadyFile());
         g_readyAt = now;
     }
     return ready;
@@ -953,7 +952,7 @@ Status GetStatus()
 void StartSetup()
 {
     std::lock_guard<std::mutex> l(g_mutex);
-    if (g_status.working || !Packed()) return;
+    if (g_status.working) return;
     if (g_thread.joinable()) g_thread.join();
     g_status = Status{};
     g_status.working = true;
@@ -972,7 +971,7 @@ void StartSetup()
         }
         catch (const netcpp::Error& e)
         {
-            error = std::string("No connection to Microsoft's download server: ") + e.what();
+            error = std::string("No connection to the download server: ") + e.what();
         }
         catch (const std::exception& e)
         {
@@ -994,8 +993,7 @@ void Cancel() { g_cancel = true; }
 bool Prepare(std::string& clangCl, std::string& envBlock, std::string& msvcVersion, std::string& error)
 {
     std::string msvc, sdk;
-    if (!ReadReady(msvc, sdk)) { error = "The built-in compiler isn't set up yet."; return false; }
-    if (!UnpackLlvm(error)) return false;
+    if (!ReadReady(msvc, sdk) || !LlvmReady()) { error = "The built-in compiler isn't set up yet."; return false; }
 
     const std::wstring ms = MsDir();
     clangCl = Ansi(LlvmDir() + L"\\bin\\clang-cl.exe");

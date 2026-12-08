@@ -186,6 +186,7 @@ void App::TableSetActive(CtEntry& e, bool on)
             e.busy = 3;
             return;
         }
+        e.cpp->SetName(e.name);
         if (!e.cpp->StartApply(m_proc, sites, e.script, err))
         {
             for (uint64_t h : e.hookEntries) m_detours.Remove(m_proc, h);
@@ -275,6 +276,7 @@ void App::TablePoll()
                         m_detours.SetHookTarget(m_proc, e.hookEntries[i], t ? t : d->trampoline);
                     }
                     e.builtSource = e.script;
+                    if (!e.cpp->DllPath().empty()) e.log += "[DLL: " + e.cpp->DllPath() + "]\n";
                     if (e.cpp->StartRun("@x90:enable", err)) { e.busy = 3; e.active = true; e.status.clear(); }
                     else { e.busy = 0; e.status = err; }
                     Log("Table: " + e.name + " on");
@@ -300,6 +302,7 @@ void App::TablePoll()
                 if (!log.empty()) e.log += log;
                 e.errorLine = ok ? 0 : CppHook::FirstErrorLine(log);
                 e.log += ok ? "[compiled OK, no errors - switch it on to apply]\n" : "[compile failed]\n";
+                if (ok && !e.cpp->DllPath().empty()) e.log += "[DLL: " + e.cpp->DllPath() + "]\n";
                 e.status = ok ? "" : "Compile failed - see the output below.";
                 e.busy = 0;
             }
@@ -1913,6 +1916,7 @@ void App::TableCompileCheck(CtEntry& e)
     if (e.kind != CtKind::Cpp || e.busy || e.active) return;
     std::string err;
     if (!e.cpp) e.cpp = std::make_shared<CppHook>((uint32_t)e.id);
+    e.cpp->SetName(e.name);
     if (!e.cpp->Available(err) || !e.cpp->StartCompile(e.script, err))
     {
         e.status = err;
@@ -1955,6 +1959,14 @@ void App::TableScriptBody(CtEntry& e, bool window)
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Compile only, to check for errors: nothing changes in the game (F7).\n"
                               "Switch it on to compile and apply.");
+        ImGui::SameLine();
+        {
+            const std::string dll = e.cpp ? e.cpp->DllPath() : std::string();
+            if (ImGui::Button(ICON_OPEN "  DLL")) ShowBuiltDll(dll);
+            ImGui::SetItemTooltip("%s", dll.empty() ? "Open the folder the built DLLs go to (%APPDATA%\\x90\\builds).\n"
+                                                      "Each script's last good build is kept there as <entry name>.dll."
+                                                    : ("The last good build, to use outside x90 too:\n" + dll).c_str());
+        }
         if (window && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
             ImGui::IsKeyPressed(ImGuiKey_F7, false) && !e.busy && !e.active)
             TableCompileCheck(e);

@@ -1,8 +1,8 @@
 {
  "format": 1,
- "version": 13,
- "hash": "bc6ccbdbac9fe030",
- "built": "2026-12-08 07:16 UTC",
+ "version": 15,
+ "hash": "5fda93c74f7ba4f2",
+ "built": "2026-12-08 07:33 UTC",
  "files": [
   "hooks.json",
   "opcodes.json",

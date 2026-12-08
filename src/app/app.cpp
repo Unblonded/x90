@@ -5504,6 +5504,7 @@ void App::CppApply()
 {
     if (m_cpp->Busy() || !m_proc.IsOpen()) return;
     CppSaveSource();
+    if (m_cppActive >= 0 && m_cppActive < (int)m_cppTabs.size()) m_cpp->SetName(m_cppTabs[m_cppActive].name);
     std::vector<CppHook::Site> sites;
     std::string err;
     if (!CppPrepareSites(m_cppSource, "C++ hook", m_cppHooked, sites, err) ||
@@ -5632,6 +5633,7 @@ void App::CppCompile()
 {
     if (m_cpp->Busy()) return;
     CppSaveSource();
+    if (m_cppActive >= 0 && m_cppActive < (int)m_cppTabs.size()) m_cpp->SetName(m_cppTabs[m_cppActive].name);
     std::string err;
     if (!m_cpp->StartCompile(m_cppSource, err))
     {
@@ -5674,6 +5676,7 @@ void App::CppPoll()
             m_cppScrollToError = m_cppErrorLine > 0;
             if (!log.empty()) m_cppLog += log;
             m_cppLog += ok ? "[compiled OK, no errors - F5 to apply it]\n" : "[compile failed]\n";
+            if (ok && !m_cpp->DllPath().empty()) m_cppLog += "[DLL: " + m_cpp->DllPath() + "]\n";
         }
         else if (ok)
         {
@@ -5703,6 +5706,7 @@ void App::CppPoll()
             m_cppLog += "[build " + std::to_string(m_cpp->LoadGen()) + " is live" +
                         (armed ? ", " + std::to_string(armed) + (armed == 1 ? " HOOK active" : " HOOKs active") : std::string()) +
                         "]\n";
+            if (!m_cpp->DllPath().empty()) m_cppLog += "[DLL: " + m_cpp->DllPath() + "]\n";
             Log("Script build " + std::to_string(m_cpp->LoadGen()) + " applied.");
         }
         else
@@ -5726,19 +5730,24 @@ void App::CppPoll()
     if (m_cppSaveAt != 0 && ImGui::GetTime() >= m_cppSaveAt) CppSaveSource();
 }
 
+// Explorer at a built script DLL (selected), or at the builds folder when there's none yet.
+void App::ShowBuiltDll(const std::string& dll)
+{
+    if (!dll.empty() && GetFileAttributesA(dll.c_str()) != INVALID_FILE_ATTRIBUTES)
+    {
+        const std::string args = "/select,\"" + dll + "\"";
+        ShellExecuteA(nullptr, "open", "explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    const std::string root = CppHook::BuildsRoot();
+    CreateDirectoryA(root.c_str(), nullptr);
+    ShellExecuteA(nullptr, "open", root.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 // No C++ compiler: set up the built-in one (license, then the one-time download with its progress), or
 // where to get Visual Studio's. Shared by the C++ Hooks window and the cheat table's C++ entries.
 void App::DrawCompilerSetup()
 {
-    if (!toolchain::Packed())
-    {
-        ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
-        ImGui::TextWrapped(ICON_WARNING "  No C++ compiler was found. Install the free Visual Studio Build Tools with the "
-                           "\"Desktop development with C++\" workload (no restart of x90 needed).");
-        ImGui::PopStyleColor();
-        ImGui::TextLinkOpenURL("Download Visual Studio Build Tools", CppHook::kBuildToolsUrl);
-        return;
-    }
     if (toolchain::Ready())
     {
         ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.6f, 1.0f), ICON_CHECK "  The C++ compiler is set up.");
@@ -5763,10 +5772,10 @@ void App::DrawCompilerSetup()
         if (ImGui::Button("Cancel")) toolchain::Cancel();
         return;
     }
-    ImGui::TextWrapped("No C++ compiler yet. x90 has one built in (clang); to compile it needs Microsoft's C++ "
-                       "runtime and the Windows SDK: a one-time download of about %d MB from Microsoft (about %d MB "
-                       "on disk, in %%APPDATA%%\\x90\\toolchain). Nothing is installed and no admin rights are needed.",
-                       toolchain::kDownloadMB, toolchain::kDiskMB);
+    ImGui::TextWrapped("No C++ compiler yet. x90 can set up its own: the clang compiler (from x90's GitHub) plus "
+                       "Microsoft's C++ runtime and Windows SDK (from Microsoft), a one-time download of about %d MB "
+                       "(about %d MB on disk, in %%APPDATA%%\\x90\\toolchain). Nothing is installed and no admin "
+                       "rights are needed.", toolchain::kDownloadMB, toolchain::kDiskMB);
     ImGui::TextUnformatted("Those files come under Microsoft's license:");
     ImGui::SameLine();
     ImGui::TextLinkOpenURL("Visual Studio Build Tools license", toolchain::kLicenseUrl);
@@ -5890,6 +5899,15 @@ void App::DrawCppHooks()
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
+    }
+    ImGui::SameLine();
+    {
+        // The built DLL, kept in %APPDATA%\x90\builds\<tab name>: open its folder with it selected.
+        const std::string dll = m_cpp->DllPath();
+        if (ImGui::Button(ICON_OPEN "  DLL")) ShowBuiltDll(dll);
+        ImGui::SetItemTooltip("%s", dll.empty() ? "Open the folder the built DLLs go to (%APPDATA%\\x90\\builds).\n"
+                                                  "Each script's last good build is kept there as <tab name>.dll."
+                                                : ("The last good build, to use outside x90 too:\n" + dll).c_str());
     }
     ImGui::SameLine();
     if (ImGui::Button(ICON_HELP "  Guide")) OpenHookGuide();

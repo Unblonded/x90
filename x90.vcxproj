@@ -265,11 +265,4 @@
     <Image Include="res\app.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <!-- res\app.rc embeds the built-in C++ compiler from third_party\llvm\llvm.pack (tools\pack_llvm.py, run by
-       build.ps1). Without it the build still works: an empty pack is written, and x90 then needs Visual C++. -->
-  <Target Name="X90LlvmPackStub" BeforeTargets="ResourceCompile" Condition="!Exists('$(ProjectDir)third_party\llvm\llvm.pack')">
-    <MakeDir Directories="$(ProjectDir)third_party\llvm" />
-    <Touch Files="$(ProjectDir)third_party\llvm\llvm.pack" AlwaysCreate="true" />
-    <Message Importance="high" Text="x90: no built-in compiler packed (run tools\pack_llvm.py, or build.ps1)." />
-  </Target>
 </Project>

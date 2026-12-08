@@ -39,8 +39,11 @@ Each build has its own globals. Use [[Keep<T>("name")]] for values that must sur
 ### What you need
 - A C++ compiler. Either one works:
   - **Visual C++**, from Visual Studio or the free **Build Tools** with the *Desktop development with C++* workload. x90 finds `cl.exe` with `vswhere`, and you don't need to restart x90 after installing. When it's installed, x90 always uses it.
-  - **x90's built-in compiler** (clang-cl and lld-link, inside x90.exe). It needs Microsoft's C++ runtime and the Windows SDK, which you download once with *Accept and set up* (about 255 MB, kept in `%APPDATA%\x90\toolchain`). It doesn't install anything or need admin rights.
+  - **x90's built-in compiler** (clang-cl and lld-link). Press *Accept and set up* once: it downloads the compiler from x90's GitHub and Microsoft's C++ runtime and Windows SDK from Microsoft (about 315 MB, kept in `%APPDATA%\x90\toolchain`). It doesn't install anything or need admin rights.
 - A **64-bit** game. C++ hooks are not available for 32-bit (WOW64) processes.
+
+### Where the DLL goes
+Every build goes to `%APPDATA%\x90\builds\<name>`, named after the script's tab (or its cheat-table entry). The last good build is kept there as `<name>.dll`, so you can use it outside x90 too, for example to inject it with another tool. The output shows its full path after each build, and the *DLL* button opens the folder with it selected. The numbered `user_N.dll` files beside it are the builds x90 hot-swaps between; they're cleaned up once no game has them loaded.
 
 ### Example
 ```cpp

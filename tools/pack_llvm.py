@@ -1,12 +1,16 @@
-"""Packs the C++ compiler x90 carries inside x90.exe (third_party/llvm/llvm.pack, resource 108).
+"""Packs the built-in C++ compiler x90 downloads during its one-time compiler setup.
 
-x90 compiles C++ scripts with Visual C++ when it is installed. Without it, x90 uses this: clang-cl +
-lld-link and clang's own headers, from the official LLVM release (Apache-2.0 WITH LLVM-exception, so it
-may ship inside x90). Microsoft's C/C++ runtime and the Windows SDK are not in it: x90 downloads those
-from Microsoft once, when it first needs them (src/code/toolchain.cpp).
+x90 compiles C++ scripts with Visual C++ when it is installed. Without it, x90 uses clang-cl + lld-link and
+clang's own headers, from the official LLVM release (Apache-2.0 WITH LLVM-exception). This packs them
+into third_party/llvm/llvm.pack (~61 MB, LZMS), which is published as an asset of the
+toolchain-llvm-<version> release on x90's GitHub; src/code/toolchain.cpp downloads it from there, checks
+its SHA-256 and unpacks it. Microsoft's C/C++ runtime and the Windows SDK are fetched from Microsoft.
 
-    python tools/pack_llvm.py            # download the release (once, ~275 MB) and pack it
-    python tools/pack_llvm.py --stub     # an empty pack: a build without the compiler
+To move to a new LLVM: set VERSION below, run this, then
+    gh release create toolchain-llvm-<version> third_party/llvm/llvm.pack --latest=false ...
+and put the version, URL, SHA-256 and size it prints into toolchain.cpp (kLlvm*).
+
+    python tools/pack_llvm.py
 
 Needs Python 3.14+ (compression.zstd) and Windows (cabinet.dll's LZMS compressor, the same codec x90
 decompresses with).
@@ -16,7 +20,6 @@ Pack format, little-endian:
     u32 file count, then per file:
         u16 path length, path (UTF-8, '/'-separated, relative to the toolchain folder)
         u64 size, u64 packed size, packed bytes (one cabinet.dll LZMS buffer, its own header included)
-An empty file means no compiler is packed.
 """
 import ctypes
 import hashlib
@@ -103,10 +106,6 @@ def download(dest):
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    if "--stub" in sys.argv:
-        open(OUT, "wb").close()
-        print(f"Wrote an empty {OUT} (no compiler packed)")
-        return
     if sys.version_info < (3, 14):
         sys.exit("pack_llvm.py needs Python 3.14 or newer (compression.zstd)")
     from compression import zstd
@@ -143,7 +142,7 @@ def main():
         f.write(out)
     os.replace(tmp, OUT)
     print(f"Packed {len(files)} files, {raw_total >> 20} MB -> {len(out) >> 20} MB: {OUT}")
-    print(f"sha256 {hashlib.sha256(out).hexdigest()}")
+    print(f"size {len(out)}  sha256 {hashlib.sha256(out).hexdigest()}")
 
 
 if __name__ == "__main__":

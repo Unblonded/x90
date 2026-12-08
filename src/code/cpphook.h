@@ -51,6 +51,14 @@ public:
     // Where to get it: the free Build Tools installer (pick "Desktop development with C++").
     static constexpr const char* kBuildToolsUrl = "https://visualstudio.microsoft.com/visual-cpp-build-tools/";
 
+    // The script's name (its tab or cheat-table entry). Builds go to %APPDATA%\x90\builds\<name>, and the
+    // last good one is kept there as <name>.dll, to use outside x90 too. Set it before building.
+    void SetName(const std::string& name) { m_name = name; }
+    // That <name>.dll, once a build succeeded ("" before).
+    std::string DllPath() const;
+    // %APPDATA%\x90\builds
+    static std::string BuildsRoot();
+
     // Opens the target and creates the shared block. Safe to call repeatedly for the same pid.
     bool Attach(const Process& proc, std::string& error);
     void Detach();  // stops the script's command loop (its HOOKs are removed by the caller) and lets go
@@ -109,6 +117,11 @@ private:
     bool Compile(const std::string& source, std::string& dllPath, std::string& log);
     bool FindCompiler(std::string& vcvars, bool wait = false) const; // wait: worker threads only
     bool EnsureEnv(std::string& error) const; // cache the toolchain env + cl.exe path (once)
+    void UseBuildDir();                       // m_buildDir = BuildsRoot()\<name>, created
+
+    std::string m_name;
+    mutable std::mutex m_dllMutex;
+    std::string m_dllPath;
 
     uint32_t m_channel = 0;
     DWORD m_pid = 0;

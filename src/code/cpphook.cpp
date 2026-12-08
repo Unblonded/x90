@@ -293,13 +293,10 @@ bool CppHook::Available(std::string& whyNot) const
     std::string vc;
     if (FindCompiler(vc) || toolchain::Ready()) return true;
     if (Searching()) whyNot = "Looking for the Visual C++ compiler...";
-    else if (toolchain::Packed())
-        whyNot = std::string(kNoCompiler) + " yet. x90 can set up its own: a one-time download of Microsoft's C++ "
-                 "runtime and Windows SDK (about " + std::to_string(toolchain::kDownloadMB) + " MB). Or install the "
-                 "free Visual Studio Build Tools (\"Desktop development with C++\").";
     else
-        whyNot = std::string(kNoCompiler) + " was found. Install the free Visual Studio Build Tools with the "
-                 "\"Desktop development with C++\" workload, then try again (no restart of x90 needed).";
+        whyNot = std::string(kNoCompiler) + " yet. x90 can set up its own: a one-time download of about " +
+                 std::to_string(toolchain::kDownloadMB) + " MB. Or install the free Visual Studio Build Tools "
+                 "(\"Desktop development with C++\").";
     return false;
 }
 
@@ -313,8 +310,7 @@ bool CppHook::EnsureEnv(std::string& error) const
         // No Visual C++: the built-in clang-cl, with Microsoft's runtime and SDK from the one-time download.
         if (!toolchain::Ready())
         {
-            error = std::string(kNoCompiler) + (toolchain::Packed() ? " yet: set up the built-in one (or install Visual Studio Build Tools)."
-                                                                    : " was found (no Visual C++ cl.exe).");
+            error = std::string(kNoCompiler) + " yet: set up the built-in one (or install Visual Studio Build Tools).";
             return false;
         }
         std::string cl, env, msvc;
@@ -407,12 +403,7 @@ bool CppHook::Attach(const Process& proc, std::string& error)
         m_block->version = kVersion;
     }
 
-    char tmp[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    m_buildDir = std::string(tmp) + "memedit_cpphook\\" + std::to_string(m_pid) +
-                 (m_channel ? "_" + std::to_string(m_channel) : std::string());
-    CreateDirectoryA((std::string(tmp) + "memedit_cpphook").c_str(), nullptr);
-    CreateDirectoryA(m_buildDir.c_str(), nullptr);
+    UseBuildDir();
     return true;
 }
 
@@ -547,6 +538,36 @@ int CppHook::FirstErrorLine(const std::string& log)
     return 0;
 }
 
+std::string CppHook::BuildsRoot() { return Narrow(DataDir()) + "\\builds"; }
+
+void CppHook::UseBuildDir()
+{
+    // The name as a folder / file name: no \ / : * ? " < > | or control characters, no trailing dots or
+    // spaces, not too long. Unnamed: "script <channel>".
+    std::wstring w;
+    if (!m_name.empty())
+    {
+        w.resize(MultiByteToWideChar(CP_UTF8, 0, m_name.c_str(), (int)m_name.size(), nullptr, 0));
+        if (!w.empty()) MultiByteToWideChar(CP_UTF8, 0, m_name.c_str(), (int)m_name.size(), w.data(), (int)w.size());
+    }
+    for (wchar_t& c : w)
+        if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+    if (w.size() > 60) w.resize(60);
+    while (!w.empty() && (w.back() == L' ' || w.back() == L'.')) w.pop_back();
+    while (!w.empty() && w.front() == L' ') w.erase(w.begin());
+    if (w.empty()) w = L"script " + std::to_wstring(m_channel);
+    const std::string root = BuildsRoot();
+    CreateDirectoryW((DataDir() + L"\\builds").c_str(), nullptr);
+    m_buildDir = root + "\\" + Narrow(w);
+    CreateDirectoryW((DataDir() + L"\\builds\\" + w).c_str(), nullptr);
+}
+
+std::string CppHook::DllPath() const
+{
+    std::lock_guard<std::mutex> lock(m_dllMutex);
+    return m_dllPath;
+}
+
 void CppHook::SetBuildOptions(const BuildOptions& o)
 {
     std::lock_guard<std::mutex> lock(g_optionsMutex);
@@ -624,6 +645,15 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
         if (log.empty()) log = "The compiler produced no DLL.";
         return false;
     }
+    // Keep the last good build as <name>.dll beside it, to use outside x90 (user_N.dll files come and go).
+    const std::string stable = m_buildDir + "\\" + m_buildDir.substr(m_buildDir.find_last_of('\\') + 1) + ".dll";
+    if (CopyFileA(dllPath.c_str(), stable.c_str(), FALSE))
+    {
+        std::lock_guard<std::mutex> lock(m_dllMutex);
+        m_dllPath = stable;
+    }
+    else
+        log += "[couldn't update " + stable + ": it's in use (loaded somewhere?), so it still holds an older build]\n";
     return true;
 }
 
@@ -831,6 +861,7 @@ bool CppHook::StartApply(const Process& proc, const std::vector<Site>& sites, co
     if (m_busy) { error = "A build is already running."; return false; }
     if (sites.size() > cpphookipc::kMaxSites) { error = "Too many HOOKs."; return false; }
     if (!Attach(proc, error)) return false;
+    UseBuildDir(); // the name may have changed since attaching
     if (m_thread.joinable()) m_thread.join();
     {
         std::lock_guard<std::mutex> lock(m_resultMutex);
@@ -846,15 +877,7 @@ bool CppHook::StartApply(const Process& proc, const std::vector<Site>& sites, co
 bool CppHook::StartCompile(const std::string& source, std::string& error)
 {
     if (m_busy) { error = "A build is already running."; return false; }
-    if (m_buildDir.empty())
-    {
-        // Not attached yet: build in a scratch folder of our own.
-        char tmp[MAX_PATH];
-        GetTempPathA(MAX_PATH, tmp);
-        CreateDirectoryA((std::string(tmp) + "memedit_cpphook").c_str(), nullptr);
-        m_buildDir = std::string(tmp) + "memedit_cpphook\\check_" + std::to_string(m_channel);
-        CreateDirectoryA(m_buildDir.c_str(), nullptr);
-    }
+    UseBuildDir();
     if (m_thread.joinable()) m_thread.join();
     {
         std::lock_guard<std::mutex> lock(m_resultMutex);
