@@ -7,20 +7,22 @@
 #include <vector>
 
 // Lifts the function that contains `address` into C-like pseudo code. On x64 the function
-// bounds come from the exception directory; otherwise the code reachable from `address` is
-// used. Registers become locals, flags come from the last compare, and control flow is
-// recovered into if / while / do-while where the shape allows, falling back to goto. Anything
+// bounds come from the exception directory (split-off chunks included); otherwise the code
+// reachable from `address` is used. Registers become variables (a1..a4 for the arguments, v1..
+// for the rest) with temporaries folded into the expressions that use them; stack slots become
+// local_XX; register saves, the stack cookie and dead stores are dropped; calls get the arguments
+// set up for them and names from debug symbols or exports; strings show as literals. Control flow
+// is recovered into if / while / do-while where the shape allows, falling back to goto. Anything
 // not modelled is kept as a /* assembly */ comment.
 bool DecompileFunction(const Process& proc, uint64_t address, std::string& out, std::string& error);
 
-// DecompileFunction's output tidied for reading inside a C++ hook: only the body; the arguments
-// called a0..a3 until their register (rcx rdx r8 r9) is reused; *(T*)(p) written Mem<T>(p) and calls
-// through a pointer Fn<T(...)>(p)(...); stack slots as local_NN; labels L1, L2, ...; and the prologue /
-// epilogue (push, pop, rsp arithmetic) and instructions it couldn't lift left out. `where` turns an
-// address into code that survives a restart (Module("game.exe") + 0x1234), or "" to leave it.
-// At most `maxLines` lines; `omitted` counts the instructions left out as unliftable.
-std::vector<std::string> TidyForHook(const std::string& pseudo, int maxLines, int& omitted,
-                                     const std::function<std::string(uint64_t)>& where = {});
+// The same function written for reading inside a C++ hook: only the body; the arguments a0..a3 (the
+// hook's own names); memory as Mem<T>(p) and calls through a pointer as Fn<T(...)>(p)(...); and the
+// instructions it couldn't lift left out. `where` turns an address into code that survives a restart
+// (Module("game.exe") + 0x1234), or "" to leave it. At most `maxLines` lines; `omitted` counts the
+// instructions left out. Empty if it can't be decompiled.
+std::vector<std::string> DecompileForHook(const Process& proc, uint64_t address, int maxLines, int& omitted,
+                                          const std::function<std::string(uint64_t)>& where = {});
 
 // A guess at the shape of the x64 function containing `address`, from how its body uses the
 // argument registers (rcx rdx r8 r9 / xmm0-3) and what it leaves in rax / xmm0 before returning.

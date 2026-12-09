@@ -4966,10 +4966,9 @@ std::string App::CppHookSnippet(uint64_t address, const std::string& expr) const
             }
         }
         // The function itself, decompiled and tidied, to copy from.
-        std::string code, derr;
         int omitted = 0;
-        const std::vector<std::string> body = m_cppHookStyle == 0 && DecompileFunction(m_proc, fn.begin, code, derr)
-                                                  ? TidyForHook(code, 60, omitted, [this](uint64_t v) {
+        const std::vector<std::string> body = m_cppHookStyle == 0
+                                                  ? DecompileForHook(m_proc, fn.begin, 60, omitted, [this](uint64_t v) {
                                                         ModuleInfo m;
                                                         if (!m_proc.ModuleFromAddress(v, m)) return std::string();
                                                         return "Module(\"" + CEscape(m.name) + "\") + " + Hex(v - m.base);
