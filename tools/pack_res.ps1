@@ -5,7 +5,10 @@
 param([Parameter(Mandatory)][string]$Dest, [Parameter(Mandatory)][string]$Files)
 $ErrorActionPreference = 'Stop'
 $Dest = $Dest.TrimEnd('\')
-Add-Type -Namespace X90 -Name Lzms -MemberDefinition @'
+# Add-Type compiles with csc, which reads LIB; under MSBuild that can list folders that don't exist
+# (CI runners), and csc's warning about them fails the compile. The P/Invoke needs no LIB.
+$env:LIB = $null
+Add-Type -Namespace X90 -Name Lzms -IgnoreWarnings -MemberDefinition @'
 [DllImport("cabinet.dll", SetLastError = true)] public static extern bool CreateCompressor(uint alg, System.IntPtr routines, out System.IntPtr h);
 [DllImport("cabinet.dll", SetLastError = true)] public static extern bool Compress(System.IntPtr h, byte[] src, System.UIntPtr srcSize, byte[] dst, System.UIntPtr dstSize, out System.UIntPtr outSize);
 [DllImport("cabinet.dll")] public static extern bool CloseCompressor(System.IntPtr h);
