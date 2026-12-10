@@ -13,6 +13,7 @@ namespace ImStb
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -967,7 +968,11 @@ GotoRequest g_goto;
 float g_mouseStill = 0.f; // seconds the mouse has rested (hover tooltips wait a moment)
 
 // Line commands, like other code editors. They work on every line the selection touches (or the caret's).
-enum LineOp { OpNone, OpCopyLine, OpCutLine, OpDuplicate, OpDeleteLine, OpMoveUp, OpMoveDown, OpComment };
+enum LineOp
+{
+    OpNone, OpCopyLine, OpCutLine, OpDuplicate, OpDeleteLine, OpMoveUp, OpMoveDown, OpComment,
+    OpIndent, OpOutdent, OpLineBelow, OpLineAbove
+};
 
 void ApplyLineOp(ImGuiInputTextCallbackData* d, int op)
 {
@@ -1078,8 +1083,145 @@ void ApplyLineOp(ImGuiInputTextCallbackData* d, int op)
         else d->CursorPos = d->SelectionStart = d->SelectionEnd = ImClamp(bs + rc + delta, bs, bs + (int)out.size());
         break;
     }
+    case OpIndent:
+    case OpOutdent:
+    {
+        // Tab / Shift+Tab on a selection: every line one level in or out (a tab or four spaces).
+        const bool tabs = !block.empty() && block[0] == '\t';
+        std::string out;
+        int firstDelta = 0;
+        for (size_t i = 0, j, k = 0; i <= block.size(); i = j + 1, k++)
+        {
+            j = block.find('\n', i);
+            if (j == std::string::npos) j = block.size();
+            std::string l = block.substr(i, j - i);
+            int delta = 0;
+            if (op == OpIndent)
+            {
+                if (l.find_first_not_of(" \t") != std::string::npos) l.insert(0, tabs ? "\t" : "    "), delta = tabs ? 1 : 4;
+            }
+            else if (!l.empty() && l[0] == '\t') l.erase(0, 1), delta = -1;
+            else
+            {
+                size_t n = 0;
+                while (n < 4 && n < l.size() && l[n] == ' ') n++;
+                l.erase(0, n);
+                delta = -(int)n;
+            }
+            if (k == 0) firstDelta = delta;
+            out += l;
+            if (j < block.size()) out += '\n';
+        }
+        replace(bs, be - bs, out);
+        if (s1 > s0)
+        {
+            d->SelectionStart = bs;
+            d->SelectionEnd = d->CursorPos = bs + (int)out.size();
+        }
+        else d->CursorPos = d->SelectionStart = d->SelectionEnd = ImClamp(bs + rc + firstDelta, bs, bs + (int)out.size());
+        break;
+    }
+    case OpLineBelow:
+    case OpLineAbove:
+    {
+        // Ctrl+Enter / Ctrl+Shift+Enter: a new line under / over this one at its indentation, wherever the caret is.
+        const int ls = lineStart(d->CursorPos), le = lineEnd(d->CursorPos);
+        int e = ls;
+        while (e < le && (b[e] == ' ' || b[e] == '\t')) e++;
+        const std::string indent(b + ls, b + e);
+        if (op == OpLineBelow)
+        {
+            replace(le, 0, "\n" + indent);
+            d->CursorPos = le + 1 + (int)indent.size();
+        }
+        else
+        {
+            replace(ls, 0, indent + "\n");
+            d->CursorPos = ls + (int)indent.size();
+        }
+        d->SelectionStart = d->SelectionEnd = d->CursorPos;
+        break;
+    }
     default: break;
     }
+}
+
+// --- find / replace / go to line ---------------------------------------------
+
+// The find bar of one editor (keyed by the editor's id), kept between frames.
+struct FindState
+{
+    bool open = false, replace = false, gotoLine = false;
+    bool focus = false;              // put the keyboard in the bar's first field next frame
+    bool focusRepl = false;          // ... or in the replace field
+    bool matchCase = false, word = false;
+    std::string query, repl, line;
+    std::string lastQuery;
+    bool lastCase = false, lastWord = false;
+    int current = -1;                // which match is the current one
+    int anchor = 0;                  // where searching starts from (the caret when the bar opened)
+    int caret = 0;                   // the caret when the bar opened
+    int scrollTo = -1;               // byte offset to bring into view
+    bool backToEditor = false;       // hand the keyboard back to the editor ...
+    int selectA = -1, selectB = -1;  // ... selecting this
+    int frames = 0;
+    std::string status;              // "Replaced 4"
+};
+std::unordered_map<ImGuiID, FindState> g_find;
+
+// Where `q` occurs in `t` (non-overlapping), optionally case-sensitive / as a whole word.
+std::vector<int> FindAll(const std::string& t, const std::string& q, bool matchCase, bool word)
+{
+    std::vector<int> r;
+    if (q.empty() || q.size() > t.size()) return r;
+    const size_t n = q.size();
+    auto low = [](char c) { return (char)tolower((unsigned char)c); };
+    for (size_t i = 0; i + n <= t.size() && r.size() < 50000; i++)
+    {
+        bool ok = true;
+        for (size_t k = 0; k < n && ok; k++) ok = matchCase ? t[i + k] == q[k] : low(t[i + k]) == low(q[k]);
+        if (!ok) continue;
+        if (word && ((i > 0 && IsWordChar(t[i - 1])) || (i + n < t.size() && IsWordChar(t[i + n])))) continue;
+        r.push_back((int)i);
+        i += n - 1;
+    }
+    return r;
+}
+
+// Boxes the matches on screen (rows between yMin and yMax), the current one brighter.
+void DrawMatches(ImDrawList* dl, const std::string& text, ImVec2 origin, float lh, const std::vector<int>& at, int len, int current,
+                 float yMin, float yMax, ImU32 fill, ImU32 currentFill, ImU32 currentEdge)
+{
+    int row = 0, ls = 0, p = 0;
+    for (size_t k = 0; k < at.size(); k++)
+    {
+        const int a = at[k];
+        for (; p < a; p++)
+            if (text[p] == '\n') row++, ls = p + 1;
+        const float y = origin.y + row * lh;
+        if (y > yMax) break;
+        if (y + lh < yMin) continue;
+        const float xa = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + ls, text.c_str() + a).x;
+        const float xb = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, text.c_str() + ls, text.c_str() + a + len).x;
+        const ImVec2 p0(origin.x + xa, y), p1(origin.x + ImMax(xb, xa + 2.f), y + lh);
+        const bool cur = (int)k == current;
+        dl->AddRectFilled(p0, p1, cur ? currentFill : fill, 2.f);
+        if (cur) dl->AddRect(p0, p1, currentEdge, 2.f);
+    }
+}
+
+void PosOf(const std::string& text, int pos, int& row, float& x);
+
+// Brings byte `pos` into view in the current (editor) child window.
+void ScrollToPos(const std::string& text, int pos, float lh, float gutterW)
+{
+    int row;
+    float x;
+    PosOf(text, pos, row, x);
+    const float y = row * lh, h = ImGui::GetWindowHeight();
+    if (y < ImGui::GetScrollY() || y + lh * 2.f > ImGui::GetScrollY() + h) ImGui::SetScrollY(ImMax(0.f, y - h * 0.35f));
+    const float w = ImGui::GetWindowWidth() - gutterW;
+    if (x < ImGui::GetScrollX() || x > ImGui::GetScrollX() + w * 0.9f) ImGui::SetScrollX(ImMax(0.f, x - w * 0.3f));
 }
 
 // A right-click menu choice, carried out once the editor has the keyboard again (the menu took it).
@@ -1138,8 +1280,162 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
                 bool scrollToMark, const CodeAssist* assist)
 {
     bool changed = false;
+
+    // Find / replace / go-to-line bar above the code (Ctrl+F, Ctrl+H, Ctrl+G).
+    const ImGuiID findKey = ImGui::GetID(id);
+    FindState& fs = g_find[findKey];
+    std::vector<int> found;
+    ImVec2 boxSize = size;
+    if (fs.open)
+    {
+        const float barTop = ImGui::GetCursorPosY();
+        const float em = ImGui::GetFontSize();
+        ImGui::PushID("##findbar");
+        const ImGuiID qId = ImGui::GetID("##q"), rId = ImGui::GetID("##r"), lId = ImGui::GetID("##line");
+        const ImGuiID act = ImGui::GetActiveID();
+        const bool barActive = act == qId || act == rId || act == lId;
+        auto close = [&](int selA, int selB) {
+            fs.open = false;
+            fs.backToEditor = true;
+            fs.frames = 0;
+            // Nothing to land on: the caret goes back where it was when the bar opened.
+            fs.selectA = selA >= 0 ? selA : fs.caret;
+            fs.selectB = selA >= 0 ? selB : fs.caret;
+        };
+        if (barActive && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+        {
+            ImGui::SetKeyOwner(ImGuiKey_Escape, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+            found = FindAll(text, fs.query, fs.matchCase, fs.word);
+            if (!fs.gotoLine && fs.current >= 0 && fs.current < (int)found.size())
+                close(found[fs.current], found[fs.current] + (int)fs.query.size());
+            else close(-1, -1);
+        }
+        // Tab / Shift+Tab move between the find and replace fields (not through the buttons between them).
+        if (fs.open && !fs.gotoLine && fs.replace && (act == qId || act == rId) && ImGui::IsKeyPressed(ImGuiKey_Tab, false))
+        {
+            ImGui::SetKeyOwner(ImGuiKey_Tab, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+            if (act == qId) fs.focusRepl = true;
+            else fs.focus = true;
+        }
+        if (fs.open && fs.gotoLine)
+        {
+            int lines = 1;
+            for (char c : text) lines += c == '\n';
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Go to line");
+            ImGui::SameLine();
+            if (fs.focus) ImGui::SetKeyboardFocusHere(), fs.focus = false;
+            ImGui::SetNextItemWidth(em * 6.f);
+            const bool enter = ImGui::InputText("##line", &fs.line, ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            ImGui::TextDisabled("of %d", lines);
+            ImGui::SameLine();
+            if (enter || ImGui::Button("Go"))
+            {
+                const int want = ImClamp(atoi(fs.line.c_str()), 1, lines);
+                int pos = 0;
+                for (int l = 1; l < want && pos < (int)text.size(); pos++)
+                    if (text[pos] == '\n') l++;
+                fs.scrollTo = pos;
+                close(pos, pos);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) close(-1, -1);
+        }
+        else if (fs.open)
+        {
+            if (fs.focus) ImGui::SetKeyboardFocusHere(), fs.focus = false;
+            ImGui::SetNextItemWidth(em * 16.f);
+            const bool enter = ImGui::InputTextWithHint("##q", "Find", &fs.query, ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (SegmentedButton("Aa", fs.matchCase)) fs.matchCase = !fs.matchCase;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Match case");
+            ImGui::SameLine(0.f, 2.f);
+            if (SegmentedButton("ab|", fs.word)) fs.word = !fs.word;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Whole word");
+            found = FindAll(text, fs.query, fs.matchCase, fs.word);
+            const int n = (int)found.size();
+            // The query changed: the first match from where the search started.
+            if (fs.query != fs.lastQuery || fs.matchCase != fs.lastCase || fs.word != fs.lastWord)
+            {
+                fs.lastQuery = fs.query, fs.lastCase = fs.matchCase, fs.lastWord = fs.word;
+                fs.current = -1;
+                for (int k = 0; k < n && fs.current < 0; k++)
+                    if (found[k] >= fs.anchor) fs.current = k;
+                if (fs.current < 0 && n) fs.current = 0;
+                if (fs.current >= 0) fs.scrollTo = found[fs.current];
+                fs.status.clear();
+            }
+            if (fs.current >= n) fs.current = n ? n - 1 : -1;
+            auto step = [&](int dir) {
+                if (!n) return;
+                fs.current = fs.current < 0 ? 0 : (fs.current + dir + n) % n;
+                fs.scrollTo = found[fs.current];
+                fs.anchor = found[fs.current];
+            };
+            if (enter)
+            {
+                step(ImGui::GetIO().KeyShift ? -1 : 1);
+                fs.focus = true; // Enter leaves the field: keep typing in it
+            }
+            if (barActive && ImGui::IsKeyPressed(ImGuiKey_F3, true)) step(ImGui::GetIO().KeyShift ? -1 : 1);
+            ImGui::SameLine();
+            if (ImGui::ArrowButton("##prev", ImGuiDir_Up)) step(-1);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Previous (Shift+Enter, Shift+F3)");
+            ImGui::SameLine(0.f, 2.f);
+            if (ImGui::ArrowButton("##next", ImGuiDir_Down)) step(1);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Next (Enter, F3)");
+            ImGui::SameLine();
+            if (fs.query.empty() || (!n && !fs.status.empty())) ImGui::TextDisabled("%s", fs.status.c_str());
+            else if (!n) ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.5f, 1.f), "No results");
+            else ImGui::TextDisabled("%d of %d%s", fs.current + 1, n, n >= 50000 ? "+" : "");
+            ImGui::SameLine();
+            if (SegmentedButton("Replace##toggle", fs.replace)) fs.replace = !fs.replace;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) close(fs.current >= 0 && fs.current < n ? found[fs.current] : -1,
+                                               fs.current >= 0 && fs.current < n ? found[fs.current] + (int)fs.query.size() : -1);
+            if (fs.open && fs.replace)
+            {
+                if (fs.focusRepl) ImGui::SetKeyboardFocusHere(), fs.focusRepl = false;
+                ImGui::SetNextItemWidth(em * 16.f);
+                const bool renter = ImGui::InputTextWithHint("##r", "Replace with", &fs.repl, ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::SameLine();
+                const bool one = ImGui::Button("Replace##one") || renter;
+                ImGui::SameLine();
+                const bool all = ImGui::Button("All");
+                if (one && fs.current >= 0 && fs.current < n)
+                {
+                    const int at = found[fs.current];
+                    text.replace((size_t)at, fs.query.size(), fs.repl);
+                    changed = true;
+                    // On to the next match after what was put in.
+                    found = FindAll(text, fs.query, fs.matchCase, fs.word);
+                    fs.anchor = at + (int)fs.repl.size();
+                    fs.current = -1;
+                    for (int k = 0; k < (int)found.size() && fs.current < 0; k++)
+                        if (found[k] >= fs.anchor) fs.current = k;
+                    if (fs.current < 0 && !found.empty()) fs.current = 0;
+                    if (fs.current >= 0) fs.scrollTo = found[fs.current];
+                    if (renter) fs.focusRepl = true; // Enter left the field: keep it for the next one
+                }
+                if (all && !found.empty())
+                {
+                    for (int k = (int)found.size() - 1; k >= 0; k--) text.replace((size_t)found[k], fs.query.size(), fs.repl);
+                    fs.status = "Replaced " + std::to_string(found.size());
+                    changed = true;
+                    found = FindAll(text, fs.query, fs.matchCase, fs.word);
+                    fs.current = found.empty() ? -1 : 0;
+                    fs.lastQuery = fs.query;
+                }
+            }
+        }
+        ImGui::PopID();
+        const float barH = ImGui::GetCursorPosY() - barTop;
+        if (boxSize.y > 0.f) boxSize.y = ImMax(em * 4.f, boxSize.y - barH);
+    }
+
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6, 4));
-    ImGui::BeginChild(id, size, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::BeginChild(id, boxSize, ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     if (mono) ImGui::PushFont(mono);
 
     const float lh = ImGui::GetTextLineHeight();
@@ -1178,6 +1474,24 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         {
             const float rel = (markLine - 1) * lh;
             ImGui::SetScrollY(ImMax(0.0f, rel - ImGui::GetWindowHeight() * 0.35f));
+        }
+    }
+    {
+        const float yMin = ImGui::GetWindowPos().y, yMax = yMin + ImGui::GetWindowHeight();
+        if (fs.open && !fs.gotoLine && !found.empty())
+            DrawMatches(dl, text, origin, lh, found, (int)fs.query.size(), fs.current, yMin, yMax, IM_COL32(230, 180, 60, 60),
+                        IM_COL32(240, 160, 40, 120), IM_COL32(250, 190, 80, 230));
+        else if (wasActive && curBefore >= 0 && lang == 0)
+        {
+            // The other uses of the name at the caret, faintly.
+            int a, b;
+            const int at = curBefore < (int)text.size() && IsWordChar(text[curBefore]) ? curBefore : curBefore - 1;
+            if (at >= 0 && WordAround(text, at, a, b) && b - a >= 2 && !isdigit((unsigned char)text[a]))
+            {
+                const std::vector<int> uses = FindAll(text, text.substr(a, b - a), true, true);
+                if (uses.size() >= 2 && uses.size() < 2000)
+                    DrawMatches(dl, text, origin, lh, uses, b - a, -1, yMin, yMax, IM_COL32(255, 255, 255, 26), 0, 0);
+            }
         }
     }
     ImVec2 content = (lang == 1) ? Syntax::DrawAsmCode(dl, origin, text.c_str())
@@ -1268,10 +1582,12 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         preA = ImClamp(pre->Stb->select_start, 0, (int)text.size());
         preB = ImClamp(pre->Stb->select_end, 0, (int)text.size());
     }
+    ImGuiKey takenKey = ImGuiKey_None; // hidden from the text box this frame (it re-claims some keys, e.g. Enter)
     auto take = [&](ImGuiKey k, bool repeat, int op) {
         if (lineOp == OpNone && ImGui::IsKeyPressed(k, repeat))
         {
             lineOp = op;
+            takenKey = k;
             ImGui::SetKeyOwner(k, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
         }
     };
@@ -1294,6 +1610,113 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
             take(ImGuiKey_UpArrow, true, OpMoveUp);
             take(ImGuiKey_DownArrow, true, OpMoveDown);
         }
+        if (!listOpen)
+        {
+            // Tab with lines selected indents them (instead of replacing them with a tab); Shift+Tab outdents.
+            const bool multi = preSel && text.find('\n', (size_t)ImMin(preA, preB)) < (size_t)ImMax(preA, preB);
+            if (!kio.KeyCtrl && !kio.KeyAlt && kio.KeyShift) take(ImGuiKey_Tab, true, OpOutdent);
+            if (!kio.KeyCtrl && !kio.KeyAlt && !kio.KeyShift && multi) take(ImGuiKey_Tab, true, OpIndent);
+            if (kio.KeyCtrl && !kio.KeyAlt)
+            {
+                take(ImGuiKey_Enter, true, kio.KeyShift ? OpLineAbove : OpLineBelow);
+                take(ImGuiKey_KeypadEnter, true, kio.KeyShift ? OpLineAbove : OpLineBelow);
+            }
+        }
+    }
+
+    // Find: Ctrl+F / Ctrl+H (replace) / Ctrl+G (go to line) open the bar above, F3 / Shift+F3 jump between
+    // matches from the caret. What's selected (or the name at the caret) is what's looked for.
+    int selA = -1, selB = -1; // select this in the text box this frame
+    auto openFind = [&](bool replace, bool gotoLine) {
+        std::string seed;
+        if (preSel)
+        {
+            const int a = ImMin(preA, preB), b = ImMax(preA, preB);
+            seed = text.substr((size_t)a, (size_t)(b - a));
+            if (seed.find('\n') != std::string::npos || seed.size() > 200) seed.clear();
+        }
+        else if (preCur >= 0)
+        {
+            int a, b;
+            const int at = preCur < (int)text.size() && IsWordChar(text[preCur]) ? preCur : preCur - 1;
+            if (at >= 0 && WordAround(text, at, a, b)) seed = text.substr((size_t)a, (size_t)(b - a));
+        }
+        if (!gotoLine && !seed.empty()) fs.query = seed;
+        fs.open = true;
+        fs.replace = replace;
+        fs.gotoLine = gotoLine;
+        fs.focus = true;
+        fs.backToEditor = false;
+        fs.anchor = preSel ? ImMin(preA, preB) : ImMax(preCur, 0);
+        fs.caret = ImMax(preCur, 0);
+        fs.lastCase = !fs.matchCase; // look again from the anchor
+        fs.line.clear();
+        fs.status.clear();
+    };
+    if (wasActive)
+    {
+        if (kio.KeyCtrl && !kio.KeyAlt && !kio.KeyShift)
+            for (auto [key, rep, go] : { std::tuple{ ImGuiKey_F, false, false }, std::tuple{ ImGuiKey_H, true, false },
+                                         std::tuple{ ImGuiKey_G, false, true } })
+                if (ImGui::IsKeyPressed(key, false))
+                {
+                    ImGui::SetKeyOwner(key, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+                    openFind(rep, go);
+                }
+        if (!kio.KeyCtrl && !kio.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_F3, true) && !fs.query.empty())
+        {
+            ImGui::SetKeyOwner(ImGuiKey_F3, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+            const std::vector<int> all = fs.open && !fs.gotoLine ? found : FindAll(text, fs.query, fs.matchCase, fs.word);
+            const int n = (int)all.size();
+            if (n)
+            {
+                const bool back = kio.KeyShift;
+                const int from = back ? (preSel ? ImMin(preA, preB) : preCur) : (preSel ? ImMax(preA, preB) : preCur);
+                int k = -1;
+                if (back)
+                {
+                    for (int i = n - 1; i >= 0 && k < 0; i--)
+                        if (all[i] < from) k = i;
+                    if (k < 0) k = n - 1;
+                }
+                else
+                {
+                    for (int i = 0; i < n && k < 0; i++)
+                        if (all[i] >= from) k = i;
+                    if (k < 0) k = 0;
+                }
+                selA = all[k];
+                selB = selA + (int)fs.query.size();
+                fs.current = k;
+                fs.anchor = selA;
+                fs.scrollTo = selA;
+            }
+        }
+    }
+    // Back from the bar (Esc, Go, close): the keyboard returns to the text, on the match / line.
+    if (fs.backToEditor)
+    {
+        if (!wasActive)
+        {
+            if (fs.frames++ == 0)
+            {
+                ImGui::FocusWindow(ImGui::GetCurrentWindow());
+                GImGui->NavNextActivateId = editId;
+                GImGui->NavNextActivateFlags = ImGuiActivateFlags_PreferInput | ImGuiActivateFlags_TryToPreserveState;
+            }
+            else if (fs.frames > 10) fs.backToEditor = false;
+        }
+        else
+        {
+            selA = fs.selectA;
+            selB = fs.selectB;
+            fs.backToEditor = false;
+        }
+    }
+    if (fs.scrollTo >= 0)
+    {
+        ScrollToPos(text, ImClamp(fs.scrollTo, 0, (int)text.size()), lh, gutterW);
+        fs.scrollTo = -1;
     }
     // A right-click menu choice: get the keyboard back first, then do it like the key would.
     if (g_menuReq.id == editId && g_menuReq.act != ActNone)
@@ -1399,9 +1822,10 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         int lineOp;
         int preCur, preA, preB;
         int gotoPos; // Ctrl+click: put the caret here
+        int selA, selB; // find: select this
     } ed{ ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter), false, lang, accept, nav,
           curBefore, g_comp.wordStart, listOpen ? &g_comp.items[ImClamp(g_comp.sel, 0, (int)g_comp.items.size() - 1)].insert : nullptr,
-          false, lineOp, preCur, preA, preB, gotoPos };
+          false, lineOp, preCur, preA, preB, gotoPos, selA, selB };
     for (ImWchar c : ImGui::GetIO().InputQueueCharacters) ed.brace |= c == '}';
     auto editCb = [](ImGuiInputTextCallbackData* d) -> int {
         Edit& in = *(Edit*)d->UserData;
@@ -1410,6 +1834,14 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         {
             d->CursorPos = d->SelectionStart = d->SelectionEnd = ImMin(in.gotoPos, d->BufTextLen);
             in.gotoPos = -1;
+            in.done = true;
+            return 0;
+        }
+        if (in.selA >= 0)
+        {
+            d->SelectionStart = ImMin(in.selA, d->BufTextLen);
+            d->SelectionEnd = d->CursorPos = ImClamp(in.selB, d->SelectionStart, d->BufTextLen);
+            in.selA = -1;
             in.done = true;
             return 0;
         }
@@ -1502,9 +1934,21 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         }
         return 0;
     };
+    // A key the editor took: the text box mustn't act on it too (Ctrl+Enter would leave the box, Tab would
+    // replace the selection with a tab). It sees the key as held rather than pressed, and not its character.
+    ImGuiKeyData* hidden = takenKey != ImGuiKey_None ? ImGui::GetKeyData(takenKey) : nullptr;
+    const float hiddenDur = hidden ? hidden->DownDuration : 0.f;
+    if (hidden)
+    {
+        hidden->DownDuration = 0.0001f; // past the press, short of a repeat
+        ImVector<ImWchar>& q = ImGui::GetIO().InputQueueCharacters;
+        for (int i = q.Size - 1; i >= 0; i--)
+            if (q[i] == '\n' || q[i] == '\r' || q[i] == '\t') q.erase(q.Data + i);
+    }
     if (ImGui::InputTextMultiline("##edit", &text, ImVec2(w, h),
                                   ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackAlways, editCb, &ed))
         changed = true;
+    if (hidden) hidden->DownDuration = hiddenDur;
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
 
@@ -1537,6 +1981,27 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
         item("Move line up", "Alt+Up", ActLine, OpMoveUp);
         item("Move line down", "Alt+Down", ActLine, OpMoveDown);
         item("Toggle comment", "Ctrl+/", ActLine, OpComment);
+        item("Indent", "Tab", ActLine, OpIndent);
+        item("Outdent", "Shift+Tab", ActLine, OpOutdent);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Find", "Ctrl+F")) openFind(false, false);
+        if (ImGui::MenuItem("Replace", "Ctrl+H")) openFind(true, false);
+        if (ImGui::MenuItem("Find next", "F3", false, !fs.query.empty()))
+        {
+            // Through the editor, like the key: once it has the keyboard back.
+            fs.backToEditor = true;
+            fs.frames = 0;
+            const std::vector<int> all = FindAll(text, fs.query, fs.matchCase, fs.word);
+            const int from = preSel ? ImMax(preA, preB) : ImMax(preCur, 0);
+            int k = -1;
+            for (int i = 0; i < (int)all.size() && k < 0; i++)
+                if (all[i] >= from) k = i;
+            if (k < 0 && !all.empty()) k = 0;
+            fs.selectA = k >= 0 ? all[k] : -1;
+            fs.selectB = k >= 0 ? all[k] + (int)fs.query.size() : -1;
+            if (k >= 0) fs.scrollTo = all[k], fs.current = k;
+        }
+        if (ImGui::MenuItem("Go to line", "Ctrl+G")) openFind(false, true);
         ImGui::EndPopup();
     }
 

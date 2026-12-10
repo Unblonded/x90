@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -61,7 +62,36 @@ struct StructDef
     int differCount = 0, splitCount = 0;       // top-level fields, from the last frame
     bool guessed = false;                      // fields guessed for the current address yet
     std::string guessedFor;                    // instance 0 expression the guess was made from
+    std::set<std::string> openRuns;            // runs of identical filler fields the user expanded (by path key)
 };
+
+// One value-search hit: `path` is the pointer path it was reached through ("" = the struct itself,
+// "20" = the object the pointer at +20 points to, "20/8" = one level further), `offset` is within that.
+struct StructHit
+{
+    std::string path;
+    uint32_t offset = 0;
+    FieldKind kind = FieldKind::Hex8;
+    uint32_t len = 0; // bytes matched
+};
+
+// What a value search looks for. Built from the text in the search box.
+enum class FindMode : uint8_t { Auto, Number, Text, Bytes };
+struct FindQuery
+{
+    bool ok = false;
+    bool number = false, text = false, bytes = false;
+    // Number
+    bool integral = false;
+    int64_t iv = 0;
+    double dv = 0, tol = 0;
+    // Text (lower-cased) / byte pattern (mask 0 = wildcard)
+    std::string str;
+    std::vector<uint8_t> pat, mask;
+};
+FindQuery ParseFindQuery(const std::string& text, FindMode mode);
+// Hits for the query in `size` bytes (offsets relative to mem), at most one per offset.
+std::vector<StructHit> FindInBytes(const uint8_t* mem, uint32_t size, const FindQuery& q, bool is64);
 
 // Guesses a layout for `size` bytes at `mem` (read from `base`), keeping the `keep` fields the user
 // typed by hand. Pointers are checked against the target's committed, readable memory.

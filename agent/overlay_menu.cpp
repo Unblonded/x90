@@ -1,9 +1,12 @@
 // In-game Script GUI menu - see overlay_menu.h.
 //
-// The window is a borderless, resizable popup that sits over the game's client area (it remembers where
-// you put it relative to the game and follows it). It never takes the focus on a click, so the game keeps
-// the keyboard, except while you type into a text field: then it takes the focus and hands it back after.
-// The hotkey (polled, only while the game is in front) shows and hides it.
+// The window is a borderless, resizable popup owned by the game's window, kept inside its client area (it
+// remembers where you put it relative to the game and follows it). Being owned rather than topmost, it
+// sits just above the game and under anything that covers the game, focused or not, like part of it.
+// It never takes the focus. While it's open the game's window procedure is subclassed: mouse and keyboard
+// input stops reaching the game, and keys / typed characters go to the menu instead. Releases still reach
+// the game so nothing it saw pressed stays held. The hotkey (polled, only while the game is in front)
+// shows and hides it.
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
@@ -11,6 +14,7 @@
 #include <dwmapi.h>
 #include <shellscalingapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <vector>
@@ -48,8 +52,92 @@ bool g_imgui = false;
 UINT g_fontDpi = 0;          // the DPI the font atlas was built for
 POINT g_offset{ 0, 0 };      // window's top-left relative to the game's client origin (physical pixels)
 bool g_placed = false;       // g_offset holds a position (the user's or the default)
-HWND g_returnFocus;          // where the keyboard goes back to after typing in the menu
 constexpr wchar_t kClass[] = L"x90_menu";
+
+// ------------------------------------------------------------------ the game's window procedure
+HWND g_hooked;                         // the game window whose procedure is ours
+WNDPROC g_gameProc;                    // its own procedure
+bool g_hookedUnicode = true;
+std::atomic<bool> g_capture{ false };  // the menu is showing: input is the menu's
+std::atomic<HWND> g_menuWnd{ nullptr };
+
+bool IsRelease(UINT m)
+{
+    return m == WM_KEYUP || m == WM_SYSKEYUP || m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP ||
+           m == WM_XBUTTONUP;
+}
+
+// Runs on the game's own thread.
+LRESULT CALLBACK GameProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+{
+    // The menu's hotkey is the menu's, open or closed (closing, the key is seen before capture ends).
+    if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_block && g_block->menu && g_block->menuKey && wp == g_block->menuKey)
+        return 0;
+    if (g_capture.load(std::memory_order_relaxed))
+    {
+        const HWND menuWnd = g_menuWnd.load(std::memory_order_relaxed);
+        const bool key = m >= WM_KEYFIRST && m <= WM_KEYLAST;
+        const bool mouse = m >= WM_MOUSEFIRST && m <= WM_MOUSELAST;
+        if (key || m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL)
+        {
+            // The keyboard (and a wheel the game was sent) belong to the menu now.
+            if (menuWnd)
+            {
+                WPARAM fw = wp;
+                if (!g_hookedUnicode && (m == WM_CHAR || m == WM_SYSCHAR) && wp >= 0x80)
+                {
+                    const char c = (char)wp;
+                    wchar_t wc = 0;
+                    if (MultiByteToWideChar(CP_ACP, 0, &c, 1, &wc, 1) == 1) fw = wc;
+                }
+                PostMessageW(menuWnd, m, fw, lp);
+            }
+            if (!IsRelease(m)) return 0;
+        }
+        else if (mouse)
+        {
+            if (!IsRelease(m)) return 0;
+        }
+        else if (m == WM_INPUT)
+            return DefWindowProcW(w, m, wp, lp); // raw input: cleaned up, not delivered
+        else if (m == WM_SETCURSOR && LOWORD(lp) == HTCLIENT)
+        {
+            SetCursor(LoadCursor(nullptr, IDC_ARROW)); // games often hide it over their client area
+            return TRUE;
+        }
+    }
+    return g_hookedUnicode ? CallWindowProcW(g_gameProc, w, m, wp, lp) : CallWindowProcA(g_gameProc, w, m, wp, lp);
+}
+
+void HookGame(HWND game)
+{
+    g_hookedUnicode = IsWindowUnicode(game) != FALSE;
+    const LONG_PTR prev = g_hookedUnicode ? SetWindowLongPtrW(game, GWLP_WNDPROC, (LONG_PTR)GameProc)
+                                          : SetWindowLongPtrA(game, GWLP_WNDPROC, (LONG_PTR)GameProc);
+    if (!prev) return;
+    g_gameProc = (WNDPROC)prev;
+    g_hooked = game;
+}
+
+// False if something subclassed the game on top of us: then our procedure has to stay (passing through).
+bool UnhookGame()
+{
+    g_capture = false;
+    if (!g_hooked) return true;
+    bool ok = true;
+    if (IsWindow(g_hooked))
+    {
+        const LONG_PTR cur = g_hookedUnicode ? GetWindowLongPtrW(g_hooked, GWLP_WNDPROC) : GetWindowLongPtrA(g_hooked, GWLP_WNDPROC);
+        if (cur == (LONG_PTR)GameProc)
+        {
+            if (g_hookedUnicode) SetWindowLongPtrW(g_hooked, GWLP_WNDPROC, (LONG_PTR)g_gameProc);
+            else SetWindowLongPtrA(g_hooked, GWLP_WNDPROC, (LONG_PTR)g_gameProc);
+        }
+        else ok = false;
+    }
+    if (ok) g_hooked = nullptr;
+    return ok;
+}
 
 // ------------------------------------------------------------------ the scripts' shared blocks
 struct Mapped
@@ -240,6 +328,31 @@ POINT GameOrigin(HWND game)
     return p;
 }
 
+// The game's client area on screen.
+bool GameBounds(RECT& out)
+{
+    HWND game = g_gameWindow ? g_gameWindow() : nullptr;
+    if (!game || !GetClientRect(game, &out)) return false;
+    const POINT o = GameOrigin(game);
+    OffsetRect(&out, o.x, o.y);
+    return out.right > out.left && out.bottom > out.top;
+}
+
+// Moves rect r (keeping its size, shrunk if it can't fit) inside bounds.
+void FitInside(RECT& r, const RECT& bounds)
+{
+    const int w = (std::min)((int)(r.right - r.left), (int)(bounds.right - bounds.left));
+    const int h = (std::min)((int)(r.bottom - r.top), (int)(bounds.bottom - bounds.top));
+    int x = (std::max)((int)bounds.left, (std::min)((int)r.left, (int)bounds.right - w));
+    int y = (std::max)((int)bounds.top, (std::min)((int)r.top, (int)bounds.bottom - h));
+    r = { x, y, x + w, y + h };
+}
+
+void DrawFrame();
+bool g_inSizeDraw = false;
+bool g_firstPlace = false; // Place is putting the window on the game for the first time
+bool g_closedOnce = false; // the menu has been shown and hidden: its hotkey hint is no longer needed
+
 void RememberPlacement()
 {
     HWND game = g_gameWindow ? g_gameWindow() : nullptr;
@@ -284,18 +397,53 @@ LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE; // a click doesn't take the keyboard from the game
     case WM_SIZE:
-        if (g_sc && wp != SIZE_MINIMIZED)
+        if (g_sc && wp != SIZE_MINIMIZED && LOWORD(lp) && HIWORD(lp))
         {
             FreeTarget();
             g_sc->ResizeBuffers(0, LOWORD(lp), HIWORD(lp), DXGI_FORMAT_UNKNOWN, 0);
             CreateTarget();
+            // While an edge is dragged Windows runs its own loop and the menu's loop doesn't draw: draw the
+            // new size here, or the old frame is shown stretched to it.
+            if (g_imgui && g_rtv && IsWindowVisible(w) && !g_inSizeDraw)
+            {
+                g_inSizeDraw = true;
+                DrawFrame();
+                g_inSizeDraw = false;
+            }
         }
         return 0;
+    case WM_MOVING:
+    {
+        // Dragged by its title: it stays inside the game.
+        RECT bounds;
+        if (GameBounds(bounds)) FitInside(*(RECT*)lp, bounds);
+        return TRUE;
+    }
+    case WM_SIZING:
+    {
+        // An edge dragged: it stops at the game's edge.
+        RECT bounds;
+        if (GameBounds(bounds))
+        {
+            RECT& r = *(RECT*)lp;
+            r.left = (std::max)(r.left, bounds.left);
+            r.top = (std::max)(r.top, bounds.top);
+            r.right = (std::min)(r.right, bounds.right);
+            r.bottom = (std::min)(r.bottom, bounds.bottom);
+        }
+        return TRUE;
+    }
     case WM_EXITSIZEMOVE:
         RememberPlacement();
+        // Dragging the frame activated the menu despite WS_EX_NOACTIVATE: the game gets the focus back.
+        if (GetForegroundWindow() == w)
+            if (HWND game = g_gameWindow ? g_gameWindow() : nullptr) SetForegroundWindow(game);
         return 0;
     case WM_DPICHANGED:
     {
+        // The first placement sets a size already worked out for the game's monitor: keep it, not the
+        // suggestion scaled from wherever the window was created.
+        if (g_firstPlace) return 0;
         const RECT* s = (const RECT*)lp;
         SetWindowPos(w, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -320,9 +468,11 @@ bool CreateMenuWindow()
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
-    g_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClass, L"x90 scripts",
+    // Owned by the game (set in Place once it's known), not topmost: above the game, under what covers it.
+    g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClass, L"x90 scripts",
                             WS_POPUP | WS_THICKFRAME, 0, 0, 360, 460, nullptr, nullptr, g_self, nullptr);
     if (!g_wnd) return false;
+    g_menuWnd = g_wnd;
     const DWORD round = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(g_wnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &round, sizeof(round));
     const BOOL dark = TRUE;
@@ -357,6 +507,7 @@ void Shutdown()
         g_imgui = false;
     }
     FreeDevice();
+    g_menuWnd = nullptr;
     if (g_wnd) DestroyWindow(g_wnd);
     g_wnd = nullptr;
     UnregisterClassW(kClass, g_self);
@@ -379,22 +530,33 @@ void KeyName(uint32_t vk, char* out, int size)
 }
 
 // Puts the window where it belongs over the game (the default spot the first time).
+// Kept inside the game's client area: a game smaller than the menu shrinks it.
 void Place(HWND game)
 {
+    // Owned by the game: Windows keeps it right above the game in the z-order and hides it with it.
+    if ((HWND)GetWindowLongPtrW(g_wnd, GWLP_HWNDPARENT) != game) SetWindowLongPtrW(g_wnd, GWLP_HWNDPARENT, (LONG_PTR)game);
     const POINT o = GameOrigin(game);
     RECT cur;
     GetWindowRect(g_wnd, &cur);
-    if (!g_placed)
+    RECT want = cur;
+    const bool first = !g_placed;
+    if (first)
     {
         const UINT dpi = MonitorDpi(game);
         g_offset = { MulDiv(24, dpi, 96), MulDiv(24, dpi, 96) };
         g_placed = true;
-        SetWindowPos(g_wnd, HWND_TOPMOST, o.x + g_offset.x, o.y + g_offset.y, MulDiv(360, dpi, 96), MulDiv(460, dpi, 96),
-                     SWP_NOACTIVATE);
-        return;
+        want = { 0, 0, MulDiv(360, dpi, 96), MulDiv(460, dpi, 96) };
     }
-    if (cur.left != o.x + g_offset.x || cur.top != o.y + g_offset.y)
-        SetWindowPos(g_wnd, HWND_TOPMOST, o.x + g_offset.x, o.y + g_offset.y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+    OffsetRect(&want, o.x + g_offset.x - want.left, o.y + g_offset.y - want.top);
+    RECT bounds;
+    if (GameBounds(bounds)) FitInside(want, bounds);
+    if (!EqualRect(&want, &cur))
+    {
+        g_firstPlace = first;
+        SetWindowPos(g_wnd, nullptr, want.left, want.top, want.right - want.left, want.bottom - want.top,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+        g_firstPlace = false;
+    }
 }
 
 void DrawFrame()
@@ -434,10 +596,14 @@ void DrawFrame()
         ImGui::TextDisabled("No script has any controls yet.");
         ImGui::TextWrapped("Checkbox(), SliderInt(), Button() and the rest in a C++ script add them here.");
     }
-    char key[64];
-    KeyName(b.menuKey, key, sizeof(key));
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s hides this menu", key);
+    // The hotkey hint, until the menu has been opened and closed once (by then it's known).
+    if (!g_closedOnce)
+    {
+        char key[64];
+        KeyName(b.menuKey, key, sizeof(key));
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s hides this menu", key);
+    }
     ImGui::End();
     ImGui::Render();
 
@@ -446,19 +612,7 @@ void DrawFrame()
     g_ctx->ClearRenderTargetView(g_rtv, clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     g_sc->Present(1, 0);
-
-    // Typing into a field needs the keyboard; give it back as soon as that's done.
-    HWND fg = GetForegroundWindow();
-    if (io.WantTextInput && fg != g_wnd)
-    {
-        g_returnFocus = fg;
-        SetForegroundWindow(g_wnd);
-    }
-    else if (!io.WantTextInput && fg == g_wnd)
-    {
-        HWND back = g_returnFocus && IsWindow(g_returnFocus) ? g_returnFocus : g_gameWindow();
-        if (back) SetForegroundWindow(back);
-    }
+    // Typing needs no focus change: the game's keys are forwarded here while the menu is open.
 }
 
 DWORD WINAPI Thread(LPVOID)
@@ -489,17 +643,21 @@ DWORD WINAPI Thread(LPVOID)
         if (g_wnd)
         {
             MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
-            {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            // No TranslateMessage: the menu never has the keyboard, its keys come forwarded from the game
+            // along with the characters the game's own loop already made of them.
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         }
 
         HWND game = g_gameWindow ? g_gameWindow() : nullptr;
-        const bool want = started && b.menu && b.menuOpen && game && IsWindowVisible(game) && !IsIconic(game) && front;
+        // Shown whether or not the game has the focus: being owned by it, it's covered with it.
+        const bool want = started && b.menu && b.menuOpen && game && IsWindowVisible(game) && !IsIconic(game);
+        // The game's window procedure: ours while the menu exists (follows the game picking a new window).
+        if (started && game && game != g_hooked && UnhookGame()) HookGame(game);
+        g_capture = want && g_hooked == game;
         if (!want)
         {
+            // Closed with its key (not just the game minimized): the hint has done its job.
+            if (visible && !b.menuOpen) g_closedOnce = true;
             if (visible) ShowWindow(g_wnd, SW_HIDE);
             visible = false;
             Sleep(30);
@@ -509,13 +667,14 @@ DWORD WINAPI Thread(LPVOID)
         if (!visible)
         {
             ShowWindow(g_wnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             visible = true;
         }
         DrawFrame(); // Present(1) paces this to the monitor
     }
+    g_capture = false;
     Shutdown();
-    return 0;
+    // Something subclassed the game on top of us: our procedure must stay, so the DLL must too.
+    return UnhookGame() ? 0 : 1;
 }
 } // namespace
 
@@ -532,9 +691,12 @@ bool Stop()
 {
     if (!g_thread) return true;
     g_quit = true;
-    const bool done = WaitForSingleObject(g_thread, 3000) == WAIT_OBJECT_0;
+    bool done = WaitForSingleObject(g_thread, 3000) == WAIT_OBJECT_0;
+    DWORD code = 0;
+    if (done && GetExitCodeThread(g_thread, &code) && code != 0) done = false; // the game's procedure is still ours
     CloseHandle(g_thread);
     g_thread = nullptr;
+    if (done) Sleep(50); // a message already inside GameProc on the game's thread
     return done;
 }
 

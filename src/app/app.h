@@ -497,6 +497,7 @@ private:
     struct StructEditReq { int id = 0; std::string path; uint32_t offset = 0; int inst = 0; int mode = 0; } m_structEdit; // mode 1 value, 2 rename
     struct StructTypeReq { int id = 0; std::string path; uint32_t offset = 0; FieldKind kind = FieldKind::Hex8; bool set = false; } m_structPending;
     struct StructToggleReq { int id = 0; std::string key, path; uint32_t offset = 0; } m_structToggle;
+    struct StructMoreReq { int id = 0; std::string path; } m_structMore; // show more of a pointed-to object
     // New tabs asked for from a row's menu: added after the tab loop, which holds references into m_structs.
     bool m_structDrawing = false;
     std::vector<std::pair<uint64_t, bool>> m_structOpenQueue; // address, always a new tab
@@ -506,6 +507,30 @@ private:
     bool m_structOpenEdit = false;
     std::map<uint64_t, std::string> m_rttiCache;
     double m_rttiCacheTime = 0;
+    // Ctrl+F in the Structures window: per tab, a value search through the struct and the objects
+    // its pointers lead to.
+    struct StructFind
+    {
+        bool open = false, focus = false, scroll = false;
+        std::string query, ran;        // box text, and what the hits are for (query + mode + depth)
+        int mode = 0;                  // FindMode
+        int depth = 1;                 // pointer levels to follow
+        std::vector<StructHit> hits;   // in table order
+        int cur = -1;
+        int nodes = 0;                 // objects searched
+        double at = 0;                 // last run
+        double editedAt = 0;           // query, mode or depth last changed
+        std::map<std::string, std::vector<std::pair<uint32_t, int>>> byPath; // path -> (offset, hit index)
+    };
+    std::map<int, StructFind> m_structFind;
+    StructFind* m_structFindDraw = nullptr;       // the current tab's, while its rows draw
+    std::string m_structNewAddr;                  // empty-state address box
+    bool ResolveStructPath(const StructDef& s, size_t inst, const std::string& path, uint64_t& out);
+    void ReflowStructFields(StructDef& s, const std::string& path, uint32_t minSize = 0);
+    void OpenStructPath(StructDef& s, const std::string& path); // expand every pointer on the way to `path`
+    void RunStructFind(StructDef& s, StructFind& f);
+    void DrawStructFind(StructDef& s, StructFind& f);
+    void DrawStructHeader(StructDef& s, const std::vector<uint64_t>& bases);
 
     // Value graph (graph.cpp)
     void DrawGraph();

@@ -196,7 +196,15 @@ std::vector<StructField> GuessLayout(const Process& proc, uint64_t base, const u
                 bool smallInt = loI != 0 && loI > -0x100000 && loI < 0x100000;
                 bool isDouble;
                 if (loI == 0) isDouble = IsRound(d) && !IsRound(hiF); // 1234.5 vs 4.6028... -> double
-                else isDouble = !smallInt && !PlausibleFloat(loF);
+                else
+                {
+                    // Random low mantissa bits pass for a plausible float about one time in seven, so a
+                    // plausible low float alone doesn't rule a double out. A real pair of floats is
+                    // usually "round" numbers; a double's high half read as a float always lands in
+                    // [0.5, 64), and [1, 64) once the double is at least 0.0078.
+                    const bool hiBand = std::fabs(hiF) >= 1.0f && std::fabs(hiF) < 64.0f;
+                    isDouble = !smallInt && (!PlausibleFloat(loF) || (hiBand && std::fabs(d) >= 0.01 && !IsRound(loF) && !IsRound(hiF)));
+                }
                 if (isDouble) take(FieldKind::Double);
             }
         }
@@ -344,6 +352,173 @@ std::string ExportStruct(const StructDef& s, bool is64)
     }
     snprintf(line, sizeof(line), "};\n#pragma pack(pop)\nstatic_assert(sizeof(%s) == 0x%X, \"%s layout\");\n", name.c_str(), s.size, name.c_str());
     out += line;
+    return out;
+}
+
+FindQuery ParseFindQuery(const std::string& in, FindMode mode)
+{
+    FindQuery q;
+    size_t a = in.find_first_not_of(" \t"), b = in.find_last_not_of(" \t");
+    if (a == std::string::npos) return q;
+    const std::string t = in.substr(a, b - a + 1);
+
+    auto asText = [&](std::string s) {
+        if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) s = s.substr(1, s.size() - 2);
+        if (s.empty()) return false;
+        for (char& c : s) c = (char)tolower((unsigned char)c);
+        q.text = true;
+        q.str = s;
+        return q.ok = true;
+    };
+    auto asBytes = [&](size_t minTokens) {
+        std::vector<std::string> tok;
+        std::istringstream ss(t);
+        for (std::string w; ss >> w;) tok.push_back(w);
+        // "DEC0AD0B" without spaces: split into pairs.
+        if (tok.size() == 1 && tok[0].size() % 2 == 0 && tok[0].size() >= 2 * minTokens)
+        {
+            std::string w = tok[0];
+            tok.clear();
+            for (size_t i = 0; i < w.size(); i += 2) tok.push_back(w.substr(i, 2));
+        }
+        if (tok.size() < minTokens) return false;
+        std::vector<uint8_t> pat, mask;
+        for (const auto& w : tok)
+        {
+            if (w == "?" || w == "??") { pat.push_back(0); mask.push_back(0); continue; }
+            if (w.size() != 2 || !isxdigit((unsigned char)w[0]) || !isxdigit((unsigned char)w[1])) return false;
+            pat.push_back((uint8_t)strtoul(w.c_str(), nullptr, 16));
+            mask.push_back(0xFF);
+        }
+        if (std::none_of(mask.begin(), mask.end(), [](uint8_t m) { return m != 0; })) return false;
+        q.bytes = true;
+        q.pat = pat;
+        q.mask = mask;
+        return q.ok = true;
+    };
+    auto asNumber = [&]() {
+        const char* s = t.c_str();
+        char* end = nullptr;
+        const bool neg = s[0] == '-';
+        if ((s[neg] == '0') && (s[neg + 1] == 'x' || s[neg + 1] == 'X'))
+        {
+            uint64_t v = strtoull(s + neg + 2, &end, 16);
+            if (end == s + neg + 2 || *end) return false;
+            q.integral = true;
+            q.iv = neg ? -(int64_t)v : (int64_t)v;
+            q.dv = (double)q.iv;
+        }
+        else
+        {
+            double d = strtod(s, &end);
+            if (end == s) return false;
+            if (*end == 'f' || *end == 'F') end++;
+            if (*end || !std::isfinite(d)) return false;
+            const char* dot = strchr(s, '.');
+            const bool exp = strpbrk(s, "eE") != nullptr;
+            q.dv = d;
+            if (!dot && !exp && std::fabs(d) < 9.2e18)
+            {
+                q.integral = true;
+                q.iv = strtoll(s, nullptr, 10);
+                q.tol = 0.5; // "30" also finds the float 30.25, like a rounded scan
+            }
+            else
+            {
+                int dec = 0;
+                if (dot && !exp)
+                    for (const char* p = dot + 1; *p >= '0' && *p <= '9'; p++) dec++;
+                q.tol = exp ? std::fabs(d) * 1e-6 : 0.5 * std::pow(10.0, -dec);
+            }
+        }
+        q.number = true;
+        return q.ok = true;
+    };
+
+    switch (mode)
+    {
+    case FindMode::Number: asNumber(); break;
+    case FindMode::Text: asText(t); break;
+    case FindMode::Bytes: asBytes(1); break;
+    default:
+        if ((t.front() == '"' || t.front() == '\'') && asText(t)) break;
+        if (t.find(' ') != std::string::npos && asBytes(2)) break;
+        if (asNumber()) break;
+        asText(t);
+        break;
+    }
+    return q;
+}
+
+std::vector<StructHit> FindInBytes(const uint8_t* mem, uint32_t size, const FindQuery& q, bool is64)
+{
+    (void)is64;
+    std::vector<StructHit> out;
+    if (!q.ok) return out;
+    auto push = [&](uint32_t o, FieldKind k, uint32_t len) {
+        StructHit h;
+        h.offset = o;
+        h.kind = k;
+        h.len = len;
+        out.push_back(h);
+    };
+    if (q.number)
+    {
+        auto within = [&](double x) { return q.dv != 0 && std::isfinite(x) && std::fabs(x) >= 1e-6 && std::fabs(x - q.dv) <= q.tol; };
+        const bool fits32 = q.integral && q.iv >= INT32_MIN && q.iv <= (int64_t)UINT32_MAX;
+        for (uint32_t o = 0; o + 4 <= size; o += 4)
+        {
+            int32_t i;
+            uint32_t u;
+            float f;
+            memcpy(&i, mem + o, 4);
+            memcpy(&u, mem + o, 4);
+            memcpy(&f, mem + o, 4);
+            if (fits32 && ((int64_t)i == q.iv || (int64_t)u == q.iv))
+            {
+                push(o, q.iv > INT32_MAX ? FieldKind::UInt32 : FieldKind::Int32, 4);
+                continue;
+            }
+            if (o % 8 == 0 && o + 8 <= size)
+            {
+                int64_t v;
+                double d;
+                memcpy(&v, mem + o, 8);
+                memcpy(&d, mem + o, 8);
+                if (q.integral && !fits32 && v == q.iv) { push(o, FieldKind::Int64, 8); o += 4; continue; }
+                if (within(d)) { push(o, FieldKind::Double, 8); o += 4; continue; }
+            }
+            if (within(f)) push(o, FieldKind::Float, 4);
+        }
+    }
+    else if (q.text)
+    {
+        const uint32_t n = (uint32_t)q.str.size();
+        for (uint32_t o = 0; o + n <= size;)
+        {
+            uint32_t k = 0;
+            while (k < n && tolower(mem[o + k]) == (unsigned char)q.str[k]) k++;
+            if (k == n) { push(o, FieldKind::Ascii, n); o += n; continue; }
+            if (o % 2 == 0 && o + n * 2 <= size)
+            {
+                k = 0;
+                while (k < n && mem[o + k * 2 + 1] == 0 && tolower(mem[o + k * 2]) == (unsigned char)q.str[k]) k++;
+                if (k == n) { push(o, FieldKind::Utf16, n * 2); o += n * 2; continue; }
+            }
+            o++;
+        }
+    }
+    else if (q.bytes)
+    {
+        const uint32_t n = (uint32_t)q.pat.size();
+        const FieldKind k = n == 2 ? FieldKind::Hex16 : n == 4 ? FieldKind::Hex32 : n == 8 ? FieldKind::Hex64 : FieldKind::Hex8;
+        for (uint32_t o = 0; o + n <= size; o++)
+        {
+            uint32_t j = 0;
+            while (j < n && (mem[o + j] & q.mask[j]) == (q.pat[j] & q.mask[j])) j++;
+            if (j == n) { push(o, k, n); o += n - 1; }
+        }
+    }
     return out;
 }
 
