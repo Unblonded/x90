@@ -43,7 +43,7 @@ Each build has its own globals. Use [[Keep<T>("name")]] for values that must sur
 - A **64-bit** game. C++ hooks are not available for 32-bit (WOW64) processes.
 
 ### Where the DLL goes
-Every build goes to `%APPDATA%\x90\builds\<name>`, named after the script's tab (or its cheat-table entry). The last good build is kept there as `<name>.dll`, so you can use it outside x90 too, for example to inject it with another tool. The output shows its full path after each build, and the *DLL* button opens the folder with it selected. The numbered `user_N.dll` files beside it are the builds x90 hot-swaps between; they're cleaned up once no game has them loaded.
+Every build goes to `%APPDATA%\x90\builds\<name>`, named after the script's tab (or its cheat-table entry). The last good build is kept there as `<name>.dll`, so you can use it outside x90 too, for example to inject it with another tool. Loaded that way, the DLL installs its HOOKs by itself (x90 builds in each one's module, offset and original bytes), then runs `OnEnable()` and `main` / `OnRun` once. `Print` output goes to the debugger (DebugView) and to `<name>.log` beside the DLL. The HOOKs only go in if the game's code there is the same as when you built it: rebuild after a game update. Script GUI controls keep their starting values, since there's no x90 to show them. The output shows its full path after each build, and the *DLL* button opens the folder with it selected. The numbered `user_N.dll` files beside it are the builds x90 hot-swaps between; they're cleaned up once no game has them loaded.
 
 ### Example
 ```cpp

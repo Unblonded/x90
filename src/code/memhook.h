@@ -239,6 +239,10 @@ static_assert(offsetof(Context, xmm) == 0x90 && sizeof(Context) == 0x190, "Conte
 // ------------------------------------------------------------------------------------- output
 
 inline cpphookipc::Block* g_block = nullptr;
+// Loaded without x90 (by another injector): no host drains the log, so Print() goes to the debugger
+// (OutputDebugString) and to <dll name>.log beside the DLL instead.
+inline bool g_alone = false;
+inline HANDLE g_aloneLog = INVALID_HANDLE_VALUE;
 inline uint32_t g_loadGen = 0; // this build's loadGen: once a newer build claims the block, stop writing Watch()
 // This build's copy of the published sites. The host rewrites blk->sites for the next build while
 // this one's HOOKs are still running, so Original() and the shield's messages must not read it live.
@@ -254,6 +258,28 @@ inline void PrintRaw(const char* s, size_t n)
     if (!b || !s) return;
     shield::NoBreak nb;
     while (InterlockedCompareExchange(&b->logLock, 1, 0) != 0) YieldProcessor();
+    if (g_alone)
+    {
+        char buf[512];
+        size_t k = 0;
+        auto flush = [&]() {
+            if (!k) return;
+            buf[k] = 0;
+            OutputDebugStringA(buf);
+            DWORD wrote;
+            if (g_aloneLog != INVALID_HANDLE_VALUE) ::WriteFile(g_aloneLog, buf, (DWORD)k, &wrote, nullptr);
+            k = 0;
+        };
+        for (size_t i = 0; i < n; i++)
+        {
+            if (s[i] == '\r') continue;
+            buf[k++] = s[i];
+            if (k == sizeof(buf) - 1) flush();
+        }
+        flush();
+        InterlockedExchange(&b->logLock, 0);
+        return;
+    }
     for (size_t i = 0; i < n; i++)
     {
         if (s[i] == '\r') continue;
@@ -1737,6 +1763,210 @@ inline void CallRun(void* p)
     else OnRun(args);
 }
 
+// ------------------------------------------------------------------------------------- without x90
+// x90 hooks each HOOK's address itself and hands the DLL the details through the shared block. When the
+// DLL is loaded by something else (another injector), there's no block: it then installs the HOOKs on its
+// own, from memhook_sites.h (written by x90 with each build: module, offset, the original bytes and how
+// to relocate them), and runs OnEnable() and main / OnRun once.
+namespace alone
+{
+struct Fix { uint32_t field, next; int64_t target; };
+struct Recipe
+{
+    const char* expr; const char* module; uint64_t rva;
+    uint32_t len, firstLen, fallsThrough, flags;
+    const unsigned char* original; const Fix* fixes; uint32_t fixCount;
+};
+} // namespace alone
+} // namespace memhook
+#if __has_include("memhook_sites.h")
+#include "memhook_sites.h"
+#endif
+namespace memhook
+{
+namespace alone
+{
+#ifndef MEMHOOK_ALONE_SITES
+inline const Recipe* const kRecipes = nullptr;
+inline const unsigned kRecipeCount = 0;
+#endif
+
+struct Patched { uint8_t* at; uint32_t len; const unsigned char* original; uint8_t* cave; bool armed; };
+inline Patched g_patched[cpphookipc::kMaxSites];
+
+// Executable memory within reach of a rel32 from `anchor`, or null.
+inline uint8_t* AllocNear(uint64_t anchor, size_t size)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uint64_t gran = si.dwAllocationGranularity, reach = 0x7FF00000ull;
+    const uint64_t minA = (uint64_t)si.lpMinimumApplicationAddress, maxA = (uint64_t)si.lpMaximumApplicationAddress;
+    const uint64_t lo = anchor > minA + reach ? anchor - reach : minA;
+    const uint64_t hi = anchor + reach < maxA ? anchor + reach : maxA;
+    auto tryAt = [&](uint64_t a) -> uint8_t* {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)a, &mbi, sizeof(mbi)) || mbi.State != MEM_FREE) return nullptr;
+        return (uint8_t*)VirtualAlloc((void*)a, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    };
+    const uint64_t start = anchor & ~(gran - 1);
+    for (uint64_t d = 0; start + d < hi || start - d > lo; d += gran)
+    {
+        if (start + d + gran < hi) if (uint8_t* p = tryAt(start + d + gran)) return p;
+        if (start > d && start - d > lo) if (uint8_t* p = tryAt(start - d)) return p;
+        if (d > reach) break;
+    }
+    return nullptr;
+}
+
+inline HMODULE FindModule(const char* name)
+{
+    wchar_t w[MAX_PATH];
+    HMODULE m = MultiByteToWideChar(CP_UTF8, 0, name, -1, w, MAX_PATH) ? GetModuleHandleW(w) : nullptr;
+    const size_t n = strlen(name);
+    if (!m && n > 4 && !_stricmp(name + n - 4, ".exe")) m = GetModuleHandleW(nullptr); // the game, renamed
+    return m;
+}
+
+inline bool SameBytes(const void* at, const void* want, size_t n)
+{
+    __try { return memcmp(at, want, n) == 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Builds each HOOK's code cave (not yet jumped to) and publishes the sites into `b` like x90 would.
+inline void Prepare(cpphookipc::Block* b)
+{
+    using namespace cpphookipc;
+    const uint32_t count = kRecipeCount < kMaxSites ? kRecipeCount : kMaxSites;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const Recipe& r = kRecipes[i];
+        Site& s = b->sites[i];
+        memset(&s, 0, sizeof(s));
+        strncpy_s(s.expr, r.expr, _TRUNCATE);
+        HMODULE m = FindModule(r.module);
+        if (!m) { Print("[HOOK(\"%s\") is off: %s isn't loaded in this process.]\n", r.expr, r.module); continue; }
+        uint8_t* at = (uint8_t*)m + r.rva;
+        if (!SameBytes(at, r.original, r.len))
+        {
+            Print("[HOOK(\"%s\") is off: the code at %s+%llX isn't what it was when this DLL was built (another version "
+                  "of the game, or something else hooked it). Rebuild it in x90 for this version.]\n",
+                  r.expr, r.module, (unsigned long long)r.rva);
+            continue;
+        }
+        const size_t size = 16 + r.len + 14;
+        uint8_t* cave = AllocNear((uint64_t)at, size);
+        const int64_t entryRel = cave ? (int64_t)(uint64_t)cave - (int64_t)((uint64_t)at + 5) : 0;
+        if (!cave || r.len < 5 || (r.len < 14 && (entryRel < INT32_MIN || entryRel > INT32_MAX)))
+        {
+            if (cave) VirtualFree(cave, 0, MEM_RELEASE);
+            Print("[HOOK(\"%s\") is off: no free memory near it for the hook's code.]\n", r.expr);
+            continue;
+        }
+        // [jmp [rip+2]; int3 int3; slot][the stolen instructions, relocated][jmp back]
+        memset(cave, 0xCC, size);
+        static const uint8_t dispatch[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0xCC, 0xCC };
+        memcpy(cave, dispatch, sizeof(dispatch));
+        const uint64_t tramp = (uint64_t)cave + 16;
+        memcpy(cave + 8, &tramp, 8);
+        memcpy(cave + 16, r.original, r.len);
+        bool ok = true;
+        for (uint32_t f = 0; f < r.fixCount; f++)
+        {
+            const Fix& x = r.fixes[f];
+            const int64_t rel = (int64_t)((uint64_t)at + (uint64_t)x.target) - (int64_t)(tramp + x.next);
+            if (rel < INT32_MIN || rel > INT32_MAX) { ok = false; break; }
+            const int32_t r32 = (int32_t)rel;
+            memcpy(cave + 16 + x.field, &r32, 4);
+        }
+        if (!ok)
+        {
+            VirtualFree(cave, 0, MEM_RELEASE);
+            Print("[HOOK(\"%s\") is off: its code refers too far away to move into the hook.]\n", r.expr);
+            continue;
+        }
+        if (r.fallsThrough)
+        {
+            uint8_t* j = cave + 16 + r.len;
+            const uint64_t back = (uint64_t)at + r.len;
+            j[0] = 0xFF; j[1] = 0x25; memset(j + 2, 0, 4); memcpy(j + 6, &back, 8);
+        }
+        s.address = (uint64_t)at;
+        s.trampoline = tramp;
+        s.skipTo = r.firstLen < r.len ? tramp + r.firstLen : (uint64_t)at + r.len;
+        s.flags = r.flags;
+        s.cave = (uint64_t)cave;
+        if (r.len <= sizeof(s.original)) { s.originalLen = (uint8_t)r.len; memcpy(s.original, r.original, r.len); }
+        g_patched[i] = { at, r.len, r.original, cave, false };
+    }
+    b->siteCount = count;
+}
+
+// Points each cave at its thunk and writes the jump into the game's code.
+inline void Arm(cpphookipc::Block* b)
+{
+    for (uint32_t i = 0; i < cpphookipc::kMaxSites; i++)
+    {
+        Patched& p = g_patched[i];
+        if (!p.cave) continue;
+        const uint64_t thunk = b->thunks[i];
+        if (!thunk) { VirtualFree(p.cave, 0, MEM_RELEASE); p.cave = nullptr; continue; }
+        memcpy(p.cave + 8, &thunk, 8);
+        DWORD old;
+        VirtualProtect(p.cave, 16 + p.len + 14, PAGE_EXECUTE_READ, &old);
+        uint8_t jmp[256];
+        memset(jmp, 0x90, p.len);
+        const int64_t rel = (int64_t)(uint64_t)p.cave - (int64_t)((uint64_t)p.at + 5);
+        if (rel >= INT32_MIN && rel <= INT32_MAX) { const int32_t r32 = (int32_t)rel; jmp[0] = 0xE9; memcpy(jmp + 1, &r32, 4); }
+        else { const uint64_t to = (uint64_t)p.cave; jmp[0] = 0xFF; jmp[1] = 0x25; memset(jmp + 2, 0, 4); memcpy(jmp + 6, &to, 8); }
+        if (!VirtualProtect(p.at, p.len, PAGE_EXECUTE_READWRITE, &old)) continue;
+        memcpy(p.at, jmp, p.len);
+        VirtualProtect(p.at, p.len, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p.at, p.len);
+        p.armed = true;
+    }
+}
+
+// FreeLibrary: put the game's code back (the caves stay, in case a thread is still in one).
+inline void Disarm()
+{
+    for (Patched& p : g_patched)
+    {
+        if (!p.armed) continue;
+        DWORD old;
+        if (!VirtualProtect(p.at, p.len, PAGE_EXECUTE_READWRITE, &old)) continue;
+        memcpy(p.at, p.original, p.len);
+        VirtualProtect(p.at, p.len, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p.at, p.len);
+        p.armed = false;
+    }
+}
+
+// A block of our own, the log file, and the HOOKs' caves.
+inline cpphookipc::Block* Begin()
+{
+    auto* b = (cpphookipc::Block*)VirtualAlloc(nullptr, sizeof(cpphookipc::Block), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!b) return nullptr;
+    b->magic = cpphookipc::kMagic;
+    b->version = cpphookipc::kVersion;
+    wchar_t path[MAX_PATH + 8];
+    DWORD n = GetModuleFileNameW((HMODULE)&__ImageBase, path, MAX_PATH);
+    if (n && n < MAX_PATH) // 0 when a manual mapper loaded us: debugger output only
+    {
+        wchar_t* dot = wcsrchr(path, L'.');
+        if (dot && !wcschr(dot, L'\\')) wcscpy_s(dot, path + MAX_PATH + 8 - dot, L".log");
+        else wcscat_s(path, L".log");
+        g_aloneLog = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    g_alone = true;
+    g_block = b;
+    Print("[x90 script loaded without x90 (pid %lu): %u HOOK(s) built in]\n", GetCurrentProcessId(), kRecipeCount);
+    Prepare(b);
+    return b;
+}
+} // namespace alone
+
 inline DWORD WINAPI Worker(LPVOID)
 {
     using namespace cpphookipc;
@@ -1745,9 +1975,13 @@ inline DWORD WINAPI Worker(LPVOID)
     // The host creates the mapping before injecting us; open it (retry briefly in case we beat it).
     HANDLE map = nullptr;
     for (int i = 0; i < 200 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) Sleep(10); }
-    if (!map) return 0;
-    Block* blk = (Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block));
-    if (!blk) { CloseHandle(map); return 0; }
+    Block* blk = nullptr;
+    if (map)
+    {
+        blk = (Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block));
+        if (!blk) { CloseHandle(map); return 0; }
+    }
+    else if (!(blk = alone::Begin())) return 0; // no x90 made a block for us: another tool loaded this DLL
     {
         uint32_t n = blk->siteCount;
         if (n > kMaxSites) n = kMaxSites;
@@ -1790,11 +2024,37 @@ inline DWORD WINAPI Worker(LPVOID)
     blk->watchCount = 0; // a fresh build starts with an empty Watch table (the old one stops writing it)
     for (int h = 0; h < g_hookCount; h++)
         if (!used[h])
-            Print("[HOOK(\"%s\") on line %d is not hooked: write its address as a plain string literal.]\n",
+            Print(g_alone ? "[HOOK(\"%s\") on line %d is off: it only runs with x90 attached (see x90's build output).]\n"
+                          : "[HOOK(\"%s\") on line %d is not hooked: write its address as a plain string literal.]\n",
                   g_hooks[h].expr, g_hooks[h].line);
     if (HasMain() && HasOnRun()) Print("[The code has both main and OnRun: Run (F6) calls main, so OnRun never runs.]\n");
+    if (g_alone) alone::Arm(blk);
     blk->ready = 1;
     CreateThread(nullptr, 0, shield::Watchdog, nullptr, 0, nullptr);
+
+    // Runs blk->args: the two reserved switch commands, else main / OnRun.
+    auto runArgs = [&]() {
+        // Cheat-table scripts are switched with two reserved commands; anything else is OnRun.
+        const char* which = !strcmp(blk->args, "@x90:enable") ? "OnEnable" : !strcmp(blk->args, "@x90:disable") ? "OnDisable"
+                          : HasMain() ? "main" : "OnRun";
+        shield::Guard guard;
+        const long trip = shield::RunGuarded(&guard, CallRun, (void*)blk->args, 0);
+        if (trip == shield::TripExit && !strcmp(which, "main"))
+            Print("[main called exit(): that would end the game, so it just stops main here. Use return instead.]\n");
+        else if (trip)
+        {
+            char why[200];
+            Print("[%s stopped: %s. The game keeps running.]\n", which, shield::Describe(trip, guard.code, why, sizeof(why)));
+        }
+    };
+    if (g_alone)
+    {
+        // Nobody to press Run or switch the script on: do both once, now.
+        strcpy_s(blk->args, "@x90:enable");
+        runArgs();
+        if (HasMain() || HasOnRun()) { blk->args[0] = 0; runArgs(); }
+        return 0;
+    }
 
     uint32_t seen = blk->runGen;
     while (!blk->stop && blk->loadGen == myGen)
@@ -1803,18 +2063,7 @@ inline DWORD WINAPI Worker(LPVOID)
         if (g != seen)
         {
             seen = g;
-            // Cheat-table scripts are switched with two reserved commands; anything else is OnRun.
-            const char* which = !strcmp(blk->args, "@x90:enable") ? "OnEnable" : !strcmp(blk->args, "@x90:disable") ? "OnDisable"
-                              : HasMain() ? "main" : "OnRun";
-            shield::Guard guard;
-            const long trip = shield::RunGuarded(&guard, CallRun, (void*)blk->args, 0);
-            if (trip == shield::TripExit && !strcmp(which, "main"))
-                Print("[main called exit(): that would end the game, so it just stops main here. Use return instead.]\n");
-            else if (trip)
-            {
-                char why[200];
-                Print("[%s stopped: %s. The game keeps running.]\n", which, shield::Describe(trip, guard.code, why, sizeof(why)));
-            }
+            runArgs();
             blk->runAck = g;
         }
         Sleep(5);
@@ -1823,8 +2072,10 @@ inline DWORD WINAPI Worker(LPVOID)
 }
 } // namespace memhook
 
-BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
 {
+    // FreeLibrary on a DLL that hooked by itself: take its jumps out of the game's code first.
+    if (reason == DLL_PROCESS_DETACH && !reserved && memhook::g_alone) memhook::alone::Disarm();
     if (reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(h);

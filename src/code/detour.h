@@ -101,3 +101,12 @@ private:
 // 5-byte relative on x86).
 std::vector<uint8_t> MakeJump(uint64_t from, uint64_t to, bool x64);
 size_t JumpSize(bool x64);
+
+// One relative field in stolen x64 code (a RIP-relative displacement or a rel32 branch), so the code can
+// be relocated later without a disassembler: the rel32 at offset `field`, in the instruction that ends at
+// offset `next`, points at the code's own address + `target`.
+struct StolenFixup { uint32_t field = 0, next = 0; int64_t target = 0; };
+// Lists the fields InstallHook's relocation rewrites in `code`, and whether it falls through (doesn't end
+// in a jmp / ret). C++ scripts bake this into their DLL so it can hook by itself outside x90.
+bool DescribeStolen(const std::vector<uint8_t>& code, std::vector<StolenFixup>& fixups, bool& fallsThrough,
+                    std::string& error);

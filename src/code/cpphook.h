@@ -113,13 +113,17 @@ public:
     static BuildOptions GetBuildOptions();
 
 private:
-    void ApplyWorker(std::vector<Site> sites, std::string source);
-    bool Compile(const std::string& source, std::string& dllPath, std::string& log);
+    void ApplyWorker(std::vector<Site> sites, std::string source, std::string sitesHeader);
+    bool Compile(const std::string& source, std::string& dllPath, std::string& log, const std::string& sitesHeader);
+    // memhook_sites.h for a build: each HOOK's module, offset, original bytes and relocation fixups, so the
+    // DLL can hook by itself when it's loaded without x90 (another injector). Notes what it can't bake in `notes`.
+    static std::string StandaloneSites(const Process& proc, const std::vector<Site>& sites, std::string& notes);
     bool FindCompiler(std::string& vcvars, bool wait = false) const; // wait: worker threads only
     bool EnsureEnv(std::string& error) const; // cache the toolchain env + cl.exe path (once)
     void UseBuildDir();                       // m_buildDir = BuildsRoot()\<name>, created
 
     std::string m_name;
+    std::string m_standaloneNotes; // StandaloneSites' notes for the running build (set before its thread starts)
     mutable std::mutex m_dllMutex;
     std::string m_dllPath;
 

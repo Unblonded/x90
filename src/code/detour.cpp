@@ -134,6 +134,49 @@ LPVOID AllocNear(HANDLE h, uint64_t anchor, size_t size)
 }
 } // namespace
 
+bool DescribeStolen(const std::vector<uint8_t>& code, std::vector<StolenFixup>& fixups, bool& fallsThrough,
+                    std::string& error)
+{
+    fixups.clear();
+    fallsThrough = true;
+    ZydisDecoder dec = MakeDecoder(true);
+    static const uint8_t kJmpAbs[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    static const uint8_t kCallAbs[8] = { 0xFF, 0x15, 0x02, 0, 0, 0, 0xEB, 0x08 };
+    size_t off = 0;
+    while (off < code.size())
+    {
+        // The same inline-address pairs RelocateStolen leaves alone.
+        const size_t left = code.size() - off;
+        if (left >= 14 && memcmp(code.data() + off, kJmpAbs, sizeof(kJmpAbs)) == 0) { off += 14; fallsThrough = false; continue; }
+        if (left >= 16 && memcmp(code.data() + off, kCallAbs, sizeof(kCallAbs)) == 0) { off += 16; fallsThrough = true; continue; }
+        ZydisDecodedInstruction ins;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code.data() + off, left, &ins, ops)))
+        {
+            error = "Could not decode a stolen instruction.";
+            return false;
+        }
+        const uint32_t next = (uint32_t)(off + ins.length);
+        if (ins.raw.disp.size == 32)
+            for (int i = 0; i < ins.operand_count; i++)
+                if (ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[i].mem.base == ZYDIS_REGISTER_RIP)
+                {
+                    fixups.push_back({ (uint32_t)(off + ins.raw.disp.offset), next, (int64_t)next + ins.raw.disp.value });
+                    break;
+                }
+        if (ins.attributes & ZYDIS_ATTRIB_IS_RELATIVE)
+            for (int i = 0; i < 2; i++)
+            {
+                if (!ins.raw.imm[i].is_relative || ins.raw.imm[i].size == 0) continue;
+                if (ins.raw.imm[i].size != 32) { error = "A stolen short branch can't be relocated."; return false; }
+                fixups.push_back({ (uint32_t)(off + ins.raw.imm[i].offset), next, (int64_t)next + ins.raw.imm[i].value.s });
+            }
+        fallsThrough = !(ins.mnemonic == ZYDIS_MNEMONIC_JMP || ins.mnemonic == ZYDIS_MNEMONIC_RET);
+        off = next;
+    }
+    return true;
+}
+
 void* AllocateNear(void* process, uint64_t anchor, size_t size) { return AllocNear((HANDLE)process, anchor, size); }
 
 size_t JumpSize(bool x64) { return x64 ? 14 : 5; }
