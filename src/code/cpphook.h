@@ -108,7 +108,9 @@ public:
     // Extra folders and libraries for every build, ';'-separated (Settings > C++ Hooks). The common
     // Windows libraries (user32, gdi32, ...) are always linked, and %APPDATA%\x90\include and \lib are
     // always searched.
-    struct BuildOptions { std::string includeDirs, libDirs, libs; bool warnings = true; }; // warnings off: /W0
+    // smallDll: link the C runtime dynamically (/MD, about 40 KB instead of 175 KB), so the DLL only loads in
+    // games that have the VC++ runtime (vcruntime140.dll) themselves.
+    struct BuildOptions { std::string includeDirs, libDirs, libs; bool warnings = true; bool smallDll = false; }; // warnings off: /W0
     static void SetBuildOptions(const BuildOptions& o);
     static BuildOptions GetBuildOptions();
 

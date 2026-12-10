@@ -947,7 +947,11 @@ inline volatile long g_crtReady = 0; // set once the C runtime is initialised
 inline void OnTerminate();
 inline void InstallThreadHandlers()
 {
+#ifndef _DLL
     if (g_crtReady) std::set_terminate(OnTerminate); // the C runtime keeps this per thread
+#endif
+    // Small DLL (/MD): the C runtime is the game's too, so its handlers are left alone. This DLL's own
+    // calls to exit / abort / terminate are rerouted instead (PatchImports).
 }
 
 inline ThreadRec* Rec()
@@ -1135,7 +1139,9 @@ inline LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
 
 enum { RCreateThread, RExitProcess, RTerminateProcess, RExitThread, RIsProcessorFeaturePresent,
        RUnhandledExceptionFilter, RSetUnhandledExceptionFilter, RFreeLibrary, RRaiseFailFastException,
-       RGetStdHandle, RGetFileType, RWriteFile, RCount };
+       RGetStdHandle, RGetFileType, RWriteFile,
+       RCrtExit, RCrtUExit, RCrtUUExit, RCrtQuickExit, RCrtAbort, RCrtTerminate, RBeginThreadEx,
+       RVfprintf, RPuts, RFputs, RFputc, RPutchar, RFwrite, RCount };
 inline void* g_real[RCount];
 
 // ---- stdout / stderr into the output window
@@ -1203,6 +1209,85 @@ inline HANDLE WINAPI HookCreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LP
     if (!h) HeapFree(GetProcessHeap(), 0, s);
     return h;
 }
+
+#ifdef _DLL
+// ---- small DLL (/MD): the C runtime is shared with the game
+// Its exit / abort / printf live in the runtime's DLL, so the Windows imports above never see them.
+// This DLL's own imports of them are rerouted instead; the game's calls are untouched. std::cout
+// writes from inside the C++ runtime's DLL, so it isn't caught: use Print or printf.
+inline bool IsStdStream(FILE* f) { return f == __acrt_iob_func(1) || f == __acrt_iob_func(2); }
+
+inline void __cdecl HookCrtExit(int code) { Escape(TripExit, 0); ((void(__cdecl*)(int))g_real[RCrtExit])(code); }
+inline void __cdecl HookCrtUExit(int code) { Escape(TripExit, 0); ((void(__cdecl*)(int))g_real[RCrtUExit])(code); }
+inline void __cdecl HookCrtUUExit(int code) { Escape(TripExit, 0); ((void(__cdecl*)(int))g_real[RCrtUUExit])(code); }
+inline void __cdecl HookCrtQuickExit(int code) { Escape(TripExit, 0); ((void(__cdecl*)(int))g_real[RCrtQuickExit])(code); }
+inline void __cdecl HookCrtAbort() { Escape(TripAbort, 0); ((void(__cdecl*)())g_real[RCrtAbort])(); }
+inline void __cdecl HookCrtTerminate() { Escape(TripAbort, 0); ((void(__cdecl*)())g_real[RCrtTerminate])(); }
+
+inline uintptr_t __cdecl HookBeginThreadEx(void* sec, unsigned stack, unsigned(__stdcall* fn)(void*), void* arg,
+                                           unsigned flags, unsigned* tid)
+{
+    using Real = uintptr_t(__cdecl*)(void*, unsigned, unsigned(__stdcall*)(void*), void*, unsigned, unsigned*);
+    const Real real = (Real)g_real[RBeginThreadEx];
+    StartArgs* s = (StartArgs*)HeapAlloc(GetProcessHeap(), 0, sizeof(StartArgs));
+    if (!s) return real(sec, stack, fn, arg, flags, tid);
+    s->fn = (LPTHREAD_START_ROUTINE)fn;
+    s->arg = arg;
+    const uintptr_t h = real(sec, stack, (unsigned(__stdcall*)(void*))ThreadStart, s, flags, tid);
+    if (!h) HeapFree(GetProcessHeap(), 0, s);
+    return h;
+}
+
+// printf / fprintf(stdout|stderr, ...) all end here.
+inline int __cdecl HookVfprintf(unsigned __int64 opt, FILE* f, const char* fmt, _locale_t loc, va_list ap)
+{
+    using Real = int(__cdecl*)(unsigned __int64, FILE*, const char*, _locale_t, va_list);
+    if (!IsStdStream(f)) return ((Real)g_real[RVfprintf])(opt, f, fmt, loc, ap);
+    va_list c;
+    va_copy(c, ap);
+    const int n = _vscprintf(fmt, c);
+    va_end(c);
+    if (n <= 0) return n;
+    char local[1024];
+    char* buf = n < (int)sizeof(local) ? local : (char*)HeapAlloc(GetProcessHeap(), 0, (size_t)n + 1);
+    if (!buf) return -1;
+    _vsnprintf_s(buf, (size_t)n + 1, _TRUNCATE, fmt, ap);
+    PrintRaw(buf, (size_t)n);
+    if (buf != local) HeapFree(GetProcessHeap(), 0, buf);
+    return n;
+}
+inline int __cdecl HookPuts(const char* t)
+{
+    PrintRaw(t, strlen(t));
+    PrintRaw("\n", 1);
+    return 0;
+}
+inline int __cdecl HookFputs(const char* t, FILE* f)
+{
+    if (!IsStdStream(f)) return ((int(__cdecl*)(const char*, FILE*))g_real[RFputs])(t, f);
+    PrintRaw(t, strlen(t));
+    return 0;
+}
+inline int __cdecl HookFputc(int ch, FILE* f)
+{
+    if (!IsStdStream(f)) return ((int(__cdecl*)(int, FILE*))g_real[RFputc])(ch, f);
+    const char c = (char)ch;
+    PrintRaw(&c, 1);
+    return ch & 0xFF;
+}
+inline int __cdecl HookPutchar(int ch)
+{
+    const char c = (char)ch;
+    PrintRaw(&c, 1);
+    return ch & 0xFF;
+}
+inline size_t __cdecl HookFwrite(const void* p, size_t size, size_t count, FILE* f)
+{
+    if (!IsStdStream(f)) return ((size_t(__cdecl*)(const void*, size_t, size_t, FILE*))g_real[RFwrite])(p, size, count, f);
+    PrintRaw((const char*)p, size * count);
+    return count;
+}
+#endif
 
 inline void WINAPI HookExitProcess(UINT code)
 {
@@ -1337,6 +1422,21 @@ __declspec(safebuffers) inline void PatchImports()
             else if (same(fn, "GetStdHandle")) { hook = (void*)&HookGetStdHandle; slot = RGetStdHandle; }
             else if (same(fn, "GetFileType")) { hook = (void*)&HookGetFileType; slot = RGetFileType; }
             else if (same(fn, "WriteFile")) { hook = (void*)&HookWriteFile; slot = RWriteFile; }
+#ifdef _DLL
+            else if (same(fn, "exit")) { hook = (void*)&HookCrtExit; slot = RCrtExit; }
+            else if (same(fn, "_exit")) { hook = (void*)&HookCrtUExit; slot = RCrtUExit; }
+            else if (same(fn, "_Exit")) { hook = (void*)&HookCrtUUExit; slot = RCrtUUExit; }
+            else if (same(fn, "quick_exit")) { hook = (void*)&HookCrtQuickExit; slot = RCrtQuickExit; }
+            else if (same(fn, "abort")) { hook = (void*)&HookCrtAbort; slot = RCrtAbort; }
+            else if (same(fn, "terminate")) { hook = (void*)&HookCrtTerminate; slot = RCrtTerminate; }
+            else if (same(fn, "_beginthreadex")) { hook = (void*)&HookBeginThreadEx; slot = RBeginThreadEx; }
+            else if (same(fn, "__stdio_common_vfprintf")) { hook = (void*)&HookVfprintf; slot = RVfprintf; }
+            else if (same(fn, "puts")) { hook = (void*)&HookPuts; slot = RPuts; }
+            else if (same(fn, "fputs")) { hook = (void*)&HookFputs; slot = RFputs; }
+            else if (same(fn, "fputc")) { hook = (void*)&HookFputc; slot = RFputc; }
+            else if (same(fn, "putchar")) { hook = (void*)&HookPutchar; slot = RPutchar; }
+            else if (same(fn, "fwrite")) { hook = (void*)&HookFwrite; slot = RFwrite; }
+#endif
             if (!hook) continue;
             if (!g_real[slot]) g_real[slot] = (void*)iat->u1.Function;
             DWORD old;
@@ -1376,10 +1476,12 @@ inline void InstallProcessHandlers()
 {
     g_crtReady = 1;
     AddVectoredExceptionHandler(0, Veh);
+#ifndef _DLL // a small DLL's C runtime is the game's: these are process-wide, so they'd change the game's handling too
     signal(SIGABRT, OnAbortSignal);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     _set_invalid_parameter_handler(OnInvalidParameter);
     _set_purecall_handler(OnPurecall);
+#endif
     InstallThreadHandlers();
 }
 
@@ -2079,9 +2181,11 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(h);
+#ifndef _DLL // a small DLL shares stdout with the game: leave its buffering alone
         // Unbuffered: printf / std::cout text shows up at once, not when 4 KB have piled up.
         setvbuf(stdout, nullptr, _IONBF, 0);
         setvbuf(stderr, nullptr, _IONBF, 0);
+#endif
         memhook::shield::InstallProcessHandlers();
         CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
     }

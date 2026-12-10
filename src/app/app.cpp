@@ -832,7 +832,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Editors
         B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex), B("CppOutputWindow", m_cppOutputOut),
         I("CppHookStyle", m_cppHookStyle, 0, 3), B("CppHookOwnTab", m_cppHookOwnTab),
-        B("CppWarnings", m_cppWarnings), B("CppLiveCheck", m_cppLiveCheck), B("CppGenHeaders", m_cppGenHeaders),
+        B("CppWarnings", m_cppWarnings), B("CppSmallDll", m_cppSmallDll), B("CppLiveCheck", m_cppLiveCheck), B("CppGenHeaders", m_cppGenHeaders),
         B("TableAutoLoad", m_tableAutoLoad),
         // FPS overlay
         I("OverlayShow", m_ovlShow, 0, 0x1FF), I("OverlayCorner", m_ovlCorner, 0, 3),
@@ -1220,7 +1220,13 @@ void App::DrawSettings()
         ImGui::InputTextWithHint("##cpplibdirs", "More library folders, ';'-separated", &m_cppLibDirs);
         ImGui::SetNextItemWidth(-FLT_MIN);
         ImGui::InputTextWithHint("##cpplibs", "Extra libraries to link  (d3d11.lib dxgi.lib mylib)", &m_cppLibs);
-        ImGui::TextDisabled("Libraries must be 64-bit and built with /MT (static CRT) or have no CRT dependency.");
+        ImGui::TextDisabled(m_cppSmallDll ? "Libraries must be 64-bit and built with /MD (or have no CRT dependency)."
+                                          : "Libraries must be 64-bit and built with /MT (static CRT) or have no CRT dependency.");
+        ImGui::Checkbox("Small DLL (needs the VC++ runtime in the game)", &m_cppSmallDll);
+        hint("On: builds link the C runtime from the game's vcruntime140.dll instead of carrying their own copy,\n"
+             "so a script DLL is about 40 KB instead of 175 KB. It won't load in a game that doesn't ship the\n"
+             "Visual C++ runtime (or have it installed), and std::cout output isn't shown (Print and printf are).\n"
+             "Your own libraries then need /MD too. Takes effect on the next build.");
         ImGui::Checkbox("Show compiler warnings", &m_cppWarnings);
         hint("Off: the compiler's warnings about your code (unused variables, conversions...) are left out of\n"
              "the output, for the Scripts window and C++ cheat-table scripts. Errors are always shown.");
@@ -5459,8 +5465,8 @@ void App::CppPollAll()
     CppEnsureTabs();
     const CppHook::BuildOptions bo = CppHook::GetBuildOptions();
     if (bo.includeDirs != m_cppIncludeDirs || bo.libDirs != m_cppLibDirs || bo.libs != m_cppLibs ||
-        bo.warnings != m_cppWarnings)
-        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs, m_cppWarnings });
+        bo.warnings != m_cppWarnings || bo.smallDll != m_cppSmallDll)
+        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs, m_cppWarnings, m_cppSmallDll });
     for (int i = 0; i < (int)m_cppTabs.size(); i++) CppWithTab(i, [&] { CppPoll(); });
 }
 

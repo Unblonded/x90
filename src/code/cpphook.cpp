@@ -679,7 +679,8 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     if (!WriteFile(m_buildDir + "\\" + cpp, source)) { log = "Could not write the source file."; return false; }
 
     // cl.exe directly with the cached toolchain environment: no cmd, no window, no vcvars re-run.
-    // /MT links the CRT statically, so the DLL loads in any target without the VC++ runtime DLLs.
+    // /MT links the CRT statically, so the DLL loads in any target without the VC++ runtime DLLs. The
+    // "small DLL" setting uses /MD instead: far smaller, but the game must have vcruntime140.dll.
     // Your own headers and libraries: %APPDATA%\x90\include and \lib, plus the folders in Settings.
     // #pragma comment(lib, "foo.lib") in the code works too.
     const BuildOptions opt = GetBuildOptions();
@@ -694,7 +695,7 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
         if (l.size() < 4 || _stricmp(l.c_str() + l.size() - 4, ".lib") != 0) l += ".lib";
         libs += " \"" + l + "\"";
     }
-    std::string args = (m_clangFlags.empty() ? std::string() : "-fuse-ld=lld " + m_clangFlags) + "/nologo /LD /std:c++20 /EHsc /O1 /MT " + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs + " /DMEMHOOK_CHANNEL=" +
+    std::string args = (m_clangFlags.empty() ? std::string() : "-fuse-ld=lld " + m_clangFlags) + "/nologo /LD /std:c++20 /EHsc /O1 " + std::string(opt.smallDll ? "/MD " : "/MT ") + std::string(opt.warnings ? "/W3" : "/W0") + " /I." + incs + " /DMEMHOOK_CHANNEL=" +
                        std::to_string(m_channel) + " \"" + cpp + "\" "
                        "/Fe:\"" + dll + "\" /Fo:\"user_" + std::to_string(n) + ".obj\" "
                        "/link /INCREMENTAL:NO" + libPaths + libs;
