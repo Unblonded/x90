@@ -249,6 +249,8 @@ inline uint32_t g_loadGen = 0; // this build's loadGen: once a newer build claim
 inline char g_siteExpr[cpphookipc::kMaxSites][cpphookipc::kExprMax] = {};
 inline uint64_t g_siteTramp[cpphookipc::kMaxSites] = {};
 inline uint32_t g_siteCount = 0;
+inline uint64_t g_siteCave[cpphookipc::kMaxSites] = {};  // each site's cave: its slot (cave + 8) jumps to the thunk
+inline uint64_t g_siteThunk[cpphookipc::kMaxSites] = {}; // the thunk this build put there
 
 // Appends text as it is to the window's output (no formatting; '\r' dropped). Safe from any thread:
 // a tiny spinlock guards the shared buffer.
@@ -944,6 +946,25 @@ inline bool InThisDll(uint64_t a) { return a >= (uint64_t)ImageStart() && a < (u
 
 inline volatile long g_crtReady = 0; // set once the C runtime is initialised
 
+// ---- unloading: FreeLibrary while the game keeps running
+// Set first thing in DLL_PROCESS_DETACH. From then on the HOOKs and the exception handler step aside,
+// and DllMain waits for game threads still inside them and stops this DLL's own threads before the
+// code goes away (anything left pointing into it would crash the game on its next call).
+inline volatile long g_unloading = 0;
+inline volatile long g_inside = 0; // game threads in a HOOK's dispatch or in the exception handler
+inline PVOID g_veh = nullptr;
+// This DLL's own threads. `quiet` is 1 while one sleeps between rounds and 2 once it is done with
+// this DLL's code: either way it holds no lock, so it can be stopped where it is.
+struct OwnThread { HANDLE h; volatile long quiet; };
+inline OwnThread g_own[2] = {}; // the worker, the watchdog
+inline void Nap(OwnThread& t, DWORD ms)
+{
+    t.quiet = 1;
+    Sleep(ms);
+    while (g_unloading) Sleep(1000); // wait here to be stopped
+    t.quiet = 0;
+}
+
 inline void OnTerminate();
 inline void InstallThreadHandlers()
 {
@@ -1113,7 +1134,16 @@ inline bool WalksTo(CONTEXT* c, ULONG64 rsp)
     return false;
 }
 
+inline LONG VehBody(EXCEPTION_POINTERS* ep);
 inline LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
+{
+    InterlockedIncrement(&g_inside);
+    const LONG r = g_unloading ? EXCEPTION_CONTINUE_SEARCH : VehBody(ep);
+    InterlockedDecrement(&g_inside);
+    return r;
+}
+
+inline LONG VehBody(EXCEPTION_POINTERS* ep)
 {
     ThreadRec* r = t_rec;
     if (!r || r->inVeh) return EXCEPTION_CONTINUE_SEARCH;
@@ -1475,7 +1505,7 @@ inline void __cdecl OnPurecall()
 inline void InstallProcessHandlers()
 {
     g_crtReady = 1;
-    AddVectoredExceptionHandler(0, Veh);
+    g_veh = AddVectoredExceptionHandler(0, Veh);
 #ifndef _DLL // a small DLL's C runtime is the game's: these are process-wide, so they'd change the game's handling too
     signal(SIGABRT, OnAbortSignal);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -1563,7 +1593,7 @@ inline DWORD WINAPI Watchdog(LPVOID)
     ULONGLONG lastSweep = GetTickCount64(), retiredAt = 0;
     for (;;)
     {
-        Sleep(100);
+        Nap(g_own[1], 100);
         const ULONGLONG now = GetTickCount64();
         const bool sweep = now - lastSweep >= 5000;
         if (sweep) lastSweep = now;
@@ -1573,7 +1603,7 @@ inline DWORD WINAPI Watchdog(LPVOID)
         if (b && b->loadGen != g_loadGen)
         {
             if (!retiredAt) retiredAt = now;
-            if (!busy && now - retiredAt >= 10000) return 0;
+            if (!busy && now - retiredAt >= 10000) { g_own[1].quiet = 2; return 0; }
         }
     }
 }
@@ -1690,7 +1720,15 @@ struct HookCall { HookFn fn; Context* c; };
 inline void CallHook(void* p) { HookCall* h = (HookCall*)p; h->fn(*h->c); }
 
 // What every thunk calls: counts the hit and runs the site's HOOK under the shield.
+inline void DispatchHook(int site, Context* c);
 extern "C" inline void memhook_Dispatch(int site, Context* c)
+{
+    InterlockedIncrement(&shield::g_inside);
+    if (!shield::g_unloading) DispatchHook(site, c); // unloading: the game's own code runs (action 0)
+    InterlockedDecrement(&shield::g_inside);
+}
+
+inline void DispatchHook(int site, Context* c)
 {
     if (g_block) InterlockedIncrement64(&g_block->hits[site]);
     const HookFn fn = g_siteFn[site];
@@ -2069,14 +2107,14 @@ inline cpphookipc::Block* Begin()
 }
 } // namespace alone
 
-inline DWORD WINAPI Worker(LPVOID)
+inline DWORD WorkerBody()
 {
     using namespace cpphookipc;
     wchar_t name[64];
     MappingName(GetCurrentProcessId(), MEMHOOK_CHANNEL, name, 64);
     // The host creates the mapping before injecting us; open it (retry briefly in case we beat it).
     HANDLE map = nullptr;
-    for (int i = 0; i < 200 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) Sleep(10); }
+    for (int i = 0; i < 200 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) shield::Nap(shield::g_own[0], 10); }
     Block* blk = nullptr;
     if (map)
     {
@@ -2084,6 +2122,7 @@ inline DWORD WINAPI Worker(LPVOID)
         if (!blk) { CloseHandle(map); return 0; }
     }
     else if (!(blk = alone::Begin())) return 0; // no x90 made a block for us: another tool loaded this DLL
+    if (shield::g_unloading) return 0; // unloaded while it was starting
     {
         uint32_t n = blk->siteCount;
         if (n > kMaxSites) n = kMaxSites;
@@ -2092,6 +2131,7 @@ inline DWORD WINAPI Worker(LPVOID)
             memcpy(g_siteExpr[i], blk->sites[i].expr, kExprMax);
             g_siteExpr[i][kExprMax - 1] = 0;
             g_siteTramp[i] = blk->sites[i].trampoline;
+            g_siteCave[i] = blk->sites[i].cave;
         }
         g_siteCount = n;
     }
@@ -2119,6 +2159,7 @@ inline DWORD WINAPI Worker(LPVOID)
             }
         }
         blk->thunks[i] = thunk;
+        g_siteThunk[i] = thunk;
     }
     // Claim this load. A newer build bumps loadGen again, which retires us so only one worker runs.
     uint32_t myGen = (uint32_t)InterlockedIncrement((volatile LONG*)&blk->loadGen);
@@ -2130,9 +2171,17 @@ inline DWORD WINAPI Worker(LPVOID)
                           : "[HOOK(\"%s\") on line %d is not hooked: write its address as a plain string literal.]\n",
                   g_hooks[h].expr, g_hooks[h].line);
     if (HasMain() && HasOnRun()) Print("[The code has both main and OnRun: Run (F6) calls main, so OnRun never runs.]\n");
+    if (shield::g_unloading) return 0;
     if (g_alone) alone::Arm(blk);
     blk->ready = 1;
-    CreateThread(nullptr, 0, shield::Watchdog, nullptr, 0, nullptr);
+    {
+        // Started directly (not through the thread guard), and counted as stoppable until it runs: an
+        // unload that comes before it gets going stops it before it touches anything.
+        using namespace shield;
+        const auto create = g_real[RCreateThread] ? (decltype(&CreateThread))g_real[RCreateThread] : &CreateThread;
+        g_own[1].quiet = 1;
+        g_own[1].h = create(nullptr, 0, Watchdog, nullptr, 0, nullptr);
+    }
 
     // Runs blk->args: the two reserved switch commands, else main / OnRun.
     auto runArgs = [&]() {
@@ -2152,6 +2201,7 @@ inline DWORD WINAPI Worker(LPVOID)
     if (g_alone)
     {
         // Nobody to press Run or switch the script on: do both once, now.
+        if (shield::g_unloading) return 0;
         strcpy_s(blk->args, "@x90:enable");
         runArgs();
         if (HasMain() || HasOnRun()) { blk->args[0] = 0; runArgs(); }
@@ -2168,16 +2218,68 @@ inline DWORD WINAPI Worker(LPVOID)
             runArgs();
             blk->runAck = g;
         }
-        Sleep(5);
+        shield::Nap(shield::g_own[0], 5);
     }
     return 0;
+}
+
+inline DWORD WINAPI Worker(LPVOID)
+{
+    WorkerBody();
+    shield::g_own[0].quiet = 2;
+    return 0;
+}
+
+// DLL_PROCESS_DETACH from FreeLibrary (an injector's Unload): the game keeps running without this
+// DLL's code, so nothing may still lead into it.
+inline void UnloadSelf()
+{
+    using namespace shield;
+    InterlockedExchange(&g_unloading, 1);
+    if (g_veh) { RemoveVectoredExceptionHandler(g_veh); g_veh = nullptr; }
+    // This DLL's own threads first (so the worker can't arm a HOOK or start the watchdog after this):
+    // each is stopped while it sleeps between rounds or once it is done, when it holds no lock. One
+    // still busy in your main / OnEnable gets 3 s.
+    const DWORD self = GetCurrentThreadId();
+    for (OwnThread& t : g_own)
+    {
+        if (!t.h) continue;
+        for (int i = 0; i < 600; i++)
+        {
+            if (WaitForSingleObject(t.h, 0) == WAIT_OBJECT_0 || GetThreadId(t.h) == self) break;
+            if (SuspendThread(t.h) == (DWORD)-1) break;
+            if (t.quiet) { TerminateThread(t.h, 0); break; } // stays suspended until it's gone
+            ResumeThread(t.h);
+            Sleep(5);
+        }
+        CloseHandle(t.h);
+        t.h = nullptr;
+    }
+    // Each HOOK's cave jumps straight to the game's own code again, unless a newer build took the slot.
+    for (uint32_t i = 0; i < g_siteCount; i++)
+    {
+        if (!g_siteCave[i] || !g_siteThunk[i] || !g_siteTramp[i]) continue;
+        auto* slot = (volatile LONG64*)(g_siteCave[i] + 8);
+        DWORD old;
+        if (!VirtualProtect((void*)slot, 8, PAGE_EXECUTE_READWRITE, &old)) continue;
+        __try { InterlockedCompareExchange64(slot, (LONG64)g_siteTramp[i], (LONG64)g_siteThunk[i]); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+        VirtualProtect((void*)slot, 8, old, &old);
+    }
+    if (g_alone) alone::Disarm(); // and the game's code is back as it was
+    // Game threads already in a HOOK finish it (up to 3 s); one that just passed a slot reaches the
+    // dispatch, sees g_unloading and goes on to the game's code.
+    for (int i = 0; i < 3000 && g_inside; i++) Sleep(1);
+    Sleep(10);
+    if (g_alone) Print("[x90 script unloaded: the game's code is back as it was]\n");
+    if (g_aloneLog != INVALID_HANDLE_VALUE) { CloseHandle(g_aloneLog); g_aloneLog = INVALID_HANDLE_VALUE; }
 }
 } // namespace memhook
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
 {
-    // FreeLibrary on a DLL that hooked by itself: take its jumps out of the game's code first.
-    if (reason == DLL_PROCESS_DETACH && !reserved && memhook::g_alone) memhook::alone::Disarm();
+    // FreeLibrary while the game runs on (not the game exiting): unhook and stop everything of ours.
+    if (reason == DLL_PROCESS_DETACH && !reserved) memhook::UnloadSelf();
     if (reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(h);
@@ -2187,7 +2289,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
         setvbuf(stderr, nullptr, _IONBF, 0);
 #endif
         memhook::shield::InstallProcessHandlers();
-        CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
+        memhook::shield::g_own[0].h = CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
     }
     return TRUE;
 }
