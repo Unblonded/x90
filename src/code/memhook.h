@@ -1990,7 +1990,8 @@ inline void Prepare(cpphookipc::Block* b)
         if (!SameBytes(at, r.original, r.len))
         {
             Print("[HOOK(\"%s\") is off: the code at %s+%llX isn't what it was when this DLL was built (another version "
-                  "of the game, or something else hooked it). Rebuild it in x90 for this version.]\n",
+                  "of the game, or something else hooked it - x90 too, if this script is applied there). Rebuild it in x90 "
+                  "for this version, or unhook it in x90 first.]\n",
                   r.expr, r.module, (unsigned long long)r.rva);
             continue;
         }
@@ -2121,8 +2122,17 @@ inline DWORD WorkerBody()
     {
         blk = (Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Block));
         if (!blk) { CloseHandle(map); return 0; }
+        // x90 is attached, but only a DLL it injected itself was invited: one loaded by another tool
+        // (test.dll from the builds folder, say) would wait for x90 to wire up HOOKs it never will.
+        if (InterlockedCompareExchange((volatile LONG*)&blk->invite, 0, 1) != 1)
+        {
+            UnmapViewOfFile(blk);
+            CloseHandle(map);
+            blk = nullptr;
+            map = nullptr;
+        }
     }
-    else if (!(blk = alone::Begin())) return 0; // no x90 made a block for us: another tool loaded this DLL
+    if (!blk && !(blk = alone::Begin())) return 0; // another tool loaded this DLL: it hooks by itself
     if (shield::g_unloading) return 0; // unloaded while it was starting
     {
         uint32_t n = blk->siteCount;

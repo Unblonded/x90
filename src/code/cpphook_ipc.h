@@ -19,7 +19,7 @@
 namespace cpphookipc
 {
 constexpr uint32_t kMagic = 0x4b48504a;   // 'JPHK'
-constexpr uint32_t kVersion = 10;
+constexpr uint32_t kVersion = 11;
 constexpr uint32_t kArgsMax = 4096;
 constexpr uint32_t kLogMax = 1u << 16;
 constexpr uint32_t kMaxSites = 16;         // HOOK()s per script
@@ -105,6 +105,8 @@ struct Block
     volatile uint32_t ready;       // DLL sets 1 once its worker is live
     volatile uint32_t siteCount;   // host: entries of `sites` in use
     volatile uint32_t stop;        // host sets 1 to make the worker exit
+    volatile uint32_t invite;      // host sets 1 just before it injects a build; that DLL takes it (back to 0).
+                                   // A DLL that finds 0 was loaded by another tool and hooks by itself.
     Site sites[kMaxSites];         // host -> DLL
     volatile uint64_t thunks[kMaxSites];      // DLL: where site i's detour should jump (0 = no matching HOOK)
     volatile int64_t hits[kMaxSites];         // DLL: times each site fired since the last build
@@ -140,7 +142,7 @@ inline void MappingName(uint32_t pid, uint32_t channel, wchar_t* out, size_t cou
         do { d[k++] = (wchar_t)(L'0' + v % 10); v /= 10; } while (v && k < 10);
         while (k) put(d[--k]);
     };
-    for (const wchar_t* p = L"Local\\x90_cpphook10_"; *p; p++) put(*p);
+    for (const wchar_t* p = L"Local\\x90_cpphook11_"; *p; p++) put(*p);
     num(pid);
     if (channel) { put(L'_'); num(channel); }
     out[n] = 0;

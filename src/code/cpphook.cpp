@@ -1043,9 +1043,11 @@ void CppHook::ApplyWorker(std::vector<Site> sites, std::string source, std::stri
     m_block->ready = 0;
     m_block->stop = 0;
     std::string err;
-    if (!InjectDll(m_process, std::wstring(dll.begin(), dll.end()), 10000, err)) { log += err; finish(); return; }
+    m_block->invite = 1; // this load is ours: the DLL joins this block instead of hooking by itself
+    if (!InjectDll(m_process, std::wstring(dll.begin(), dll.end()), 10000, err)) { m_block->invite = 0; log += err; finish(); return; }
 
     for (int i = 0; i < 400 && m_block->loadGen == oldGen; i++) Sleep(10);
+    m_block->invite = 0;
     if (m_block->loadGen == oldGen)
     {
         log += "The injected DLL did not start inside the target.";
