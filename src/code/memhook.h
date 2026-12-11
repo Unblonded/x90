@@ -28,6 +28,7 @@
 //   Original("game.exe+55A0")     a HOOKed function without your hook, for Fn<>
 //   Keep<int>("kills")            a variable that keeps its value when you rebuild (F5 again):
 //                                   static int& kills = Keep<int>("kills");  kills++;
+//   CreateRemoteThread([] { ... }) starts a guarded worker thread in this process; returns its HANDLE
 //
 // Your code can't take the game down. Whatever goes wrong in a HOOK - a bad pointer, a throw, a
 // divide by zero, endless recursion, a stack buffer overrun, abort(), exit(), std::terminate, a loop
@@ -55,6 +56,8 @@
 #include <vector>
 #include <initializer_list>
 #include <type_traits>
+#include <functional>
+#include <memory>
 #include "cpphook_ipc.h"
 #if __has_include("overlay_ipc.h")
 #include "overlay_ipc.h" // the in-game menu, for a DLL loaded without x90
@@ -1423,6 +1426,21 @@ inline HANDLE WINAPI HookCreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LP
     HANDLE h = real(sa, stack, ThreadStart, s, flags, tid);
     if (!h) HeapFree(GetProcessHeap(), 0, s);
     return h;
+}
+
+template<class F>
+inline HANDLE CreateRemoteThread(F&& function)
+{
+    using Task = typename std::decay<F>::type;
+    auto* task = new (std::nothrow) Task(static_cast<F&&>(function));
+    if (!task) return nullptr;
+    HANDLE thread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+        std::unique_ptr<Task> task(static_cast<Task*>(p));
+        (*task)();
+        return 0;
+    }, task, 0, nullptr);
+    if (!thread) delete task;
+    return thread;
 }
 
 #ifdef _DLL
