@@ -19,13 +19,26 @@ const MenuKey kMenuKeys[] = {
     { "F6", 0x75 }, { "F7", 0x76 }, { "F8", 0x77 }, { "F9", 0x78 }, { "F10", 0x79 }, { "F11", 0x7A },
     { "F12", 0x7B }, { "Pause", 0x13 }, { "Scroll Lock", 0x91 },
 };
-const char* MenuKeyName(int vk)
+} // namespace
+
+const char* App::MenuKeyName(int vk)
 {
     for (const MenuKey& k : kMenuKeys)
         if (k.vk == vk) return k.name;
     return "?";
 }
-} // namespace
+
+bool App::MenuKeyCombo(const char* id, int& vk)
+{
+    bool changed = false;
+    if (ImGui::BeginCombo(id, MenuKeyName(vk)))
+    {
+        for (const MenuKey& k : kMenuKeys)
+            if (ImGui::Selectable(k.name, k.vk == vk) && k.vk != vk) { vk = k.vk; changed = true; }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
 
 std::vector<App::ScriptSource> App::ScriptSources()
 {
@@ -160,12 +173,7 @@ void App::DrawScriptGui()
         ImGui::TextDisabled("key");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(Px(110));
-        if (ImGui::BeginCombo("##menukey", MenuKeyName(m_ovlMenuKey)))
-        {
-            for (const MenuKey& k : kMenuKeys)
-                if (ImGui::Selectable(k.name, k.vk == m_ovlMenuKey)) m_ovlMenuKey = k.vk;
-            ImGui::EndCombo();
-        }
+        MenuKeyCombo("##menukey", m_ovlMenuKey);
         ImGui::SetItemTooltip("Shows and hides the menu while the game is in front.");
         if (b && m_ovlMenu && b->menuError)
             ImGui::TextColored(kColErr, "The menu couldn't start in the game (no Direct3D 11 device).");

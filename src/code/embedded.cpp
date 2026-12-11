@@ -1017,6 +1017,15 @@ std::string ResourceText(int resourceId)
     return ResourceBytes(resourceId, data) ? std::string(data.begin(), data.end()) : std::string();
 }
 
+bool ResourceRaw(int resourceId, const uint8_t*& data, size_t& size)
+{
+    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(resourceId), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
+    HGLOBAL h = res ? LoadResource(nullptr, res) : nullptr;
+    data = h ? (const uint8_t*)LockResource(h) : nullptr;
+    size = res ? SizeofResource(nullptr, res) : 0;
+    return data && size;
+}
+
 bool ResourceBytes(int resourceId, std::vector<uint8_t>& out)
 {
     out.clear();

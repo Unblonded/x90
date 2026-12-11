@@ -616,6 +616,73 @@ std::string CppHook::StandaloneSites(const Process& proc, const std::vector<Site
            std::to_string(count) + ";\n} // namespace memhook::alone\n";
 }
 
+namespace
+{
+// Whether the code declares Script GUI controls (memhook.h: Checkbox, SliderInt, ... ).
+bool UsesScriptGui(const std::string& src)
+{
+    static const char* const kFns[] = { "Checkbox(", "SliderInt(", "SliderFloat(", "Button(", "Text(", "Separator(",
+                                        "Header(", "InputInt(", "InputFloat(", "Combo(", "ColorEdit(" };
+    for (const char* f : kFns)
+        for (size_t at = src.find(f); at != std::string::npos; at = src.find(f, at + 1))
+            if (!at || !(isalnum((unsigned char)src[at - 1]) || src[at - 1] == '_')) return true;
+    return false;
+}
+
+// A .res file holding the in-game menu agent as RCDATA 900, still packed (memhook.h unpacks it). Written
+// directly (both link.exe and lld-link take .res files), so no resource compiler is needed.
+bool WriteMenuRes(const std::string& path)
+{
+    const uint8_t* agent = nullptr;
+    size_t size = 0;
+    if (!ResourceRaw(106 /*res/app.rc: overlay_agent.dll*/, agent, size)) return false;
+    std::string res;
+    auto u16 = [&](uint16_t v) { res.append((const char*)&v, 2); };
+    auto u32 = [&](uint32_t v) { res.append((const char*)&v, 4); };
+    auto entry = [&](uint32_t dataSize, uint16_t type, uint16_t name, uint16_t flags, uint16_t lang) {
+        u32(dataSize); u32(32);           // data size, header size
+        u16(0xFFFF); u16(type);           // type by number
+        u16(0xFFFF); u16(name);           // name by number
+        u32(0); u16(flags); u16(lang);    // data version, memory flags, language
+        u32(0); u32(0);                   // version, characteristics
+    };
+    entry(0, 0, 0, 0, 0);                 // the empty entry every .res starts with
+    entry((uint32_t)size, 10 /*RT_RCDATA*/, 900, 0x30, 0);
+    res.append((const char*)agent, size);
+    while (res.size() % 4) res.push_back(0);
+    return WriteFile(path, res);
+}
+} // namespace
+
+bool CppHook::SetDllMenuKey(const std::string& dll, int vk)
+{
+    if (vk <= 0 || vk >= 255) return false;
+    HANDLE f = CreateFileA(dll.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    bool ok = false;
+    LARGE_INTEGER len{};
+    if (GetFileSizeEx(f, &len) && len.QuadPart > 16 && len.QuadPart < (256ll << 20))
+    {
+        std::vector<uint8_t> b((size_t)len.QuadPart);
+        DWORD got = 0;
+        if (ReadFile(f, b.data(), (DWORD)b.size(), &got, nullptr) && got == b.size())
+        {
+            static const uint8_t kMark[8] = { 'X', '9', '0', 'M', 'K', 'E', 'Y', '!' }; // memhook.h g_menuCfg
+            for (size_t i = 0; i + 12 <= b.size() && !ok; i += 4)
+                if (!memcmp(&b[i], kMark, 8))
+                {
+                    const uint32_t v = (uint32_t)vk;
+                    LARGE_INTEGER at{};
+                    at.QuadPart = (LONGLONG)(i + 8);
+                    DWORD wrote = 0;
+                    ok = SetFilePointerEx(f, at, nullptr, FILE_BEGIN) && ::WriteFile(f, &v, 4, &wrote, nullptr) && wrote == 4;
+                }
+        }
+    }
+    CloseHandle(f);
+    return ok;
+}
+
 std::string CppHook::BuildsRoot() { return Narrow(DataDir()) + "\\builds"; }
 
 void CppHook::UseBuildDir()
@@ -665,6 +732,7 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     // Fresh headers + source for this build, so the build folder always matches the running tool.
     WriteFile(m_buildDir + "\\cpphook_ipc.h", ResourceText(104 /*res/app.rc*/));
     WriteFile(m_buildDir + "\\memhook.h", ResourceText(105 /*res/app.rc*/));
+    WriteFile(m_buildDir + "\\overlay_ipc.h", ResourceText(108 /*res/app.rc*/));
     // Always rewritten: a build without HOOKs must not pick up an older build's sites.
     WriteFile(m_buildDir + "\\memhook_sites.h", sitesHeader.empty() ? std::string("#pragma once\n") : sitesHeader);
 
@@ -702,6 +770,9 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     // memhook.h's entry point starts the C runtime (and so your globals' constructors) under its crash
     // guard. Only with memhook.h: without it the symbol doesn't exist (and the DLL couldn't run anyway).
     if (source.find("memhook.h") != std::string::npos) args += " /ENTRY:memhook_Entry";
+    // Code with Checkbox / Slider / ... carries x90's in-game menu, so it has one when another tool loads it.
+    if (source.find("memhook.h") != std::string::npos && UsesScriptGui(source) && WriteMenuRes(m_buildDir + "\\menu.res"))
+        args += " menu.res";
     std::string raw;
     const bool timedOut = RunExe(m_clPath, args, m_buildDir, m_envBlock, raw, kCompileMs) == kTimedOut;
     log = TidyLog(raw);
@@ -734,6 +805,7 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
     const std::string stable = m_buildDir + "\\" + m_buildDir.substr(m_buildDir.find_last_of('\\') + 1) + ".dll";
     if (CopyFileA(dllPath.c_str(), stable.c_str(), FALSE))
     {
+        SetDllMenuKey(stable, opt.menuKey);
         std::lock_guard<std::mutex> lock(m_dllMutex);
         m_dllPath = stable;
     }
@@ -758,6 +830,7 @@ bool CppHook::CheckSyntax(const std::string& source, std::string& output, std::s
     {
         WriteFile(m_buildDir + "\\cpphook_ipc.h", ResourceText(104 /*res/app.rc*/));
         WriteFile(m_buildDir + "\\memhook.h", ResourceText(105 /*res/app.rc*/));
+        WriteFile(m_buildDir + "\\overlay_ipc.h", ResourceText(108 /*res/app.rc*/));
     }
     file = "check.cpp";
     if (!WriteFile(m_buildDir + "\\" + file, source)) { output = "Could not write the source file."; return false; }

@@ -1961,11 +1961,8 @@ void App::TableScriptBody(CtEntry& e, bool window)
                               "Switch it on to compile and apply.");
         ImGui::SameLine();
         {
-            const std::string dll = e.cpp ? e.cpp->DllPath() : std::string();
-            if (ImGui::Button(ICON_OPEN "  DLL")) ShowBuiltDll(dll);
-            ImGui::SetItemTooltip("%s", dll.empty() ? "Open the folder the built DLLs go to (%APPDATA%\\x90\\builds).\n"
-                                                      "Each script's last good build is kept there as <entry name>.dll."
-                                                    : ("The last good build, to use outside x90 too:\n" + dll).c_str());
+            DrawBuiltDllButton(e.cpp ? e.cpp->DllPath() : std::string(),
+                               "Each script's last good build is kept there as <entry name>.dll.");
         }
         if (window && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
             ImGui::IsKeyPressed(ImGuiKey_F7, false) && !e.busy && !e.active)

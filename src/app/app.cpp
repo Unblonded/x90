@@ -832,7 +832,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Editors
         B("CppHighlight", m_cppHighlight), B("CalcHex", m_calcHex), B("CppOutputWindow", m_cppOutputOut),
         I("CppHookStyle", m_cppHookStyle, 0, 3), B("CppHookOwnTab", m_cppHookOwnTab),
-        B("CppWarnings", m_cppWarnings), B("CppSmallDll", m_cppSmallDll), B("CppLiveCheck", m_cppLiveCheck), B("CppGenHeaders", m_cppGenHeaders),
+        B("CppWarnings", m_cppWarnings), B("CppSmallDll", m_cppSmallDll), I("DllMenuKey", m_dllMenuKey, 1, 254), B("CppLiveCheck", m_cppLiveCheck), B("CppGenHeaders", m_cppGenHeaders),
         B("TableAutoLoad", m_tableAutoLoad),
         // FPS overlay
         I("OverlayShow", m_ovlShow, 0, 0x1FF), I("OverlayCorner", m_ovlCorner, 0, 3),
@@ -5465,8 +5465,8 @@ void App::CppPollAll()
     CppEnsureTabs();
     const CppHook::BuildOptions bo = CppHook::GetBuildOptions();
     if (bo.includeDirs != m_cppIncludeDirs || bo.libDirs != m_cppLibDirs || bo.libs != m_cppLibs ||
-        bo.warnings != m_cppWarnings || bo.smallDll != m_cppSmallDll)
-        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs, m_cppWarnings, m_cppSmallDll });
+        bo.warnings != m_cppWarnings || bo.smallDll != m_cppSmallDll || bo.menuKey != m_dllMenuKey)
+        CppHook::SetBuildOptions({ m_cppIncludeDirs, m_cppLibDirs, m_cppLibs, m_cppWarnings, m_cppSmallDll, m_dllMenuKey });
     for (int i = 0; i < (int)m_cppTabs.size(); i++) CppWithTab(i, [&] { CppPoll(); });
 }
 
@@ -5735,6 +5735,37 @@ void App::CppPoll()
     if (m_cppSaveAt != 0 && ImGui::GetTime() >= m_cppSaveAt) CppSaveSource();
 }
 
+void App::DrawBuiltDllButton(const std::string& dll, const char* noDllTip)
+{
+    ImGui::PushID(dll.c_str());
+    if (ImGui::Button(ICON_OPEN "  DLL")) ImGui::OpenPopup("##dll");
+    ImGui::SetItemTooltip("%s", dll.empty() ? ("The folder the built DLLs go to (%APPDATA%\\x90\\builds).\n" + std::string(noDllTip)).c_str()
+                                            : ("The last good build, to use outside x90 too:\n" + dll).c_str());
+    if (ImGui::BeginPopup("##dll"))
+    {
+        static std::string s_err; // the last key change that couldn't be written, for this popup
+        ImGui::TextDisabled("%s", dll.empty() ? "No build yet." : dll.c_str());
+        if (ImGui::Button(ICON_OPEN "  Show in folder")) { ShowBuiltDll(dll); ImGui::CloseCurrentPopup(); }
+        ImGui::Separator();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("In-game menu key");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(Px(110));
+        if (MenuKeyCombo("##dllkey", m_dllMenuKey))
+        {
+            s_err.clear();
+            if (!dll.empty() && GetFileAttributesA(dll.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                !CppHook::SetDllMenuKey(dll, m_dllMenuKey))
+                s_err = "Couldn't change the DLL: it's loaded in a game (unload it first), or it was built before this setting.";
+        }
+        ImGui::TextDisabled("When another tool loads the DLL (no x90), this key shows its Checkbox / Slider menu\n"
+                            "in the game. Changing it updates the DLL now; no rebuild needed.");
+        if (!s_err.empty()) ErrorText("%s", s_err.c_str());
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+}
+
 // Explorer at a built script DLL (selected), or at the builds folder when there's none yet.
 void App::ShowBuiltDll(const std::string& dll)
 {
@@ -5908,11 +5939,7 @@ void App::DrawCppHooks()
     ImGui::SameLine();
     {
         // The built DLL, kept in %APPDATA%\x90\builds\<tab name>: open its folder with it selected.
-        const std::string dll = m_cpp->DllPath();
-        if (ImGui::Button(ICON_OPEN "  DLL")) ShowBuiltDll(dll);
-        ImGui::SetItemTooltip("%s", dll.empty() ? "Open the folder the built DLLs go to (%APPDATA%\\x90\\builds).\n"
-                                                  "Each script's last good build is kept there as <tab name>.dll."
-                                                : ("The last good build, to use outside x90 too:\n" + dll).c_str());
+        DrawBuiltDllButton(m_cpp->DllPath(), "Each script's last good build is kept there as <tab name>.dll.");
     }
     ImGui::SameLine();
     if (ImGui::Button(ICON_HELP "  Guide")) OpenHookGuide();

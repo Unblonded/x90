@@ -56,6 +56,10 @@
 #include <initializer_list>
 #include <type_traits>
 #include "cpphook_ipc.h"
+#if __has_include("overlay_ipc.h")
+#include "overlay_ipc.h" // the in-game menu, for a DLL loaded without x90
+#define MEMHOOK_HAS_MENU 1
+#endif
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 extern "C" void __cdecl __report_gsfailure(ULONG_PTR stack_cookie); // the C runtime's (see shield::RedirectGsFailure)
@@ -243,6 +247,11 @@ inline cpphookipc::Block* g_block = nullptr;
 // (OutputDebugString) and to <dll name>.log beside the DLL instead.
 inline bool g_alone = false;
 inline HANDLE g_aloneLog = INVALID_HANDLE_VALUE;
+inline HANDLE g_aloneMap = nullptr;  // its block, named so the in-game menu can open it
+inline uint32_t g_aloneChannel = 0;
+// The key that shows the in-game menu when loaded without x90. x90 writes the key into the built DLL
+// file (it finds the two marker words), so it can change without a rebuild.
+inline volatile uint32_t g_menuCfg[4] = { 0x4D303958u /*X90M*/, 0x2159454Bu /*KEY!*/, 0x2D /*Insert*/, 0 };
 inline uint32_t g_loadGen = 0; // this build's loadGen: once a newer build claims the block, stop writing Watch()
 // This build's copy of the published sites. The host rewrites blk->sites for the next build while
 // this one's HOOKs are still running, so Original() and the shield's messages must not read it live.
@@ -2086,7 +2095,14 @@ inline void Disarm()
 // A block of our own, the log file, and the HOOKs' caves.
 inline cpphookipc::Block* Begin()
 {
-    auto* b = (cpphookipc::Block*)VirtualAlloc(nullptr, sizeof(cpphookipc::Block), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    // A channel of its own (never one of x90's), from where it's loaded.
+    g_aloneChannel = 0x40000000u | ((uint32_t)((uintptr_t)&__ImageBase >> 16) & 0x3FFFFFFFu);
+    wchar_t mapName[64];
+    cpphookipc::MappingName(GetCurrentProcessId(), g_aloneChannel, mapName, 64);
+    g_aloneMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(cpphookipc::Block), mapName);
+    auto* b = g_aloneMap ? (cpphookipc::Block*)MapViewOfFile(g_aloneMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(cpphookipc::Block))
+                         : nullptr;
+    if (!b) b = (cpphookipc::Block*)VirtualAlloc(nullptr, sizeof(cpphookipc::Block), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!b) return nullptr;
     b->magic = cpphookipc::kMagic;
     b->version = cpphookipc::kVersion;
@@ -2105,6 +2121,123 @@ inline cpphookipc::Block* Begin()
     Print("[x90 script loaded without x90 (pid %lu): %u HOOK(s) built in]\n", GetCurrentProcessId(), kRecipeCount);
     Prepare(b);
     return b;
+}
+// The in-game menu for Checkbox / Slider / ... when no x90 is there to show them: x90 put its menu agent
+// (overlay_agent.dll, LZMS-packed) in this DLL as resource 900 when the code uses them. It's unpacked
+// to %TEMP% and loaded, with a block that lists this DLL's controls and the key from g_menuCfg.
+inline HANDLE g_menuMap = nullptr;
+#ifdef MEMHOOK_HAS_MENU
+inline overlayipc::Block* g_menu = nullptr;
+#endif
+inline void StartMenu()
+{
+#ifdef MEMHOOK_HAS_MENU
+    HMODULE self = (HMODULE)&__ImageBase;
+    HRSRC r = FindResourceW(self, MAKEINTRESOURCEW(900), MAKEINTRESOURCEW(10));
+    HGLOBAL hr = r ? LoadResource(self, r) : nullptr;
+    const uint8_t* data = hr ? (const uint8_t*)LockResource(hr) : nullptr;
+    const DWORD size = r ? SizeofResource(self, r) : 0;
+    if (!data || size < 12 || memcmp(data, "X90Z", 4) != 0) return; // no controls in the code: no menu
+    uint64_t raw = 0;
+    memcpy(&raw, data + 4, 8);
+
+    wchar_t name[64];
+    overlayipc::MappingName(GetCurrentProcessId(), name, 64);
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(overlayipc::Block), name);
+    const bool existed = map && GetLastError() == ERROR_ALREADY_EXISTS;
+    auto* b = map ? (overlayipc::Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlayipc::Block)) : nullptr;
+    if (!b) { if (map) CloseHandle(map); return; }
+    if (existed && b->magic == overlayipc::kMagic && b->version == overlayipc::kVersion && b->ready && !b->gone && !b->stop)
+    {
+        Print("[The in-game menu is off: x90's overlay is already in this game. Use x90's Script GUI instead.]\n");
+        UnmapViewOfFile(b);
+        CloseHandle(map);
+        return;
+    }
+    memset((void*)b, 0, sizeof(overlayipc::Block));
+    b->magic = overlayipc::kMagic;
+    b->version = overlayipc::kVersion;
+    b->show = overlayipc::kShowDefault;
+    b->scale = 1.0f;
+    b->opacity = 170;
+    b->onlyFocused = 1;
+    b->gpu = -1;
+    const uint32_t vk = g_menuCfg[2] && g_menuCfg[2] < 255 ? g_menuCfg[2] : 0x2D;
+    b->menuKey = vk;
+    b->menu = 1;
+    b->sources[0].channel = g_aloneChannel;
+    {
+        wchar_t path[MAX_PATH];
+        char stem[64] = "script";
+        if (DWORD n = GetModuleFileNameW(self, path, MAX_PATH); n && n < MAX_PATH)
+        {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            base = base ? base + 1 : path;
+            WideCharToMultiByte(CP_UTF8, 0, base, -1, stem, sizeof(stem), nullptr, nullptr);
+            if (char* dot = strrchr(stem, '.')) *dot = 0;
+        }
+        strncpy_s(b->sources[0].name, stem, _TRUNCATE);
+    }
+    b->sourceCount = 1;
+
+    // Unpack (cabinet.dll, loaded only now) and write it once per size to %TEMP%.
+    using CreateFn = BOOL(WINAPI*)(DWORD, void*, void**);
+    using DecompFn = BOOL(WINAPI*)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*);
+    using CloseFn = BOOL(WINAPI*)(void*);
+    HMODULE cab = LoadLibraryW(L"cabinet.dll");
+    auto create = cab ? (CreateFn)GetProcAddress(cab, "CreateDecompressor") : nullptr;
+    auto decomp = cab ? (DecompFn)GetProcAddress(cab, "Decompress") : nullptr;
+    auto close = cab ? (CloseFn)GetProcAddress(cab, "CloseDecompressor") : nullptr;
+    uint8_t* out = raw && raw < (64ull << 20) ? (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)raw, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
+    void* dec = nullptr;
+    SIZE_T got = 0;
+    const bool unpacked = out && create && decomp && close && create(5 /*COMPRESS_ALGORITHM_LZMS*/, nullptr, &dec) &&
+                          decomp(dec, data + 12, size - 12, out, (SIZE_T)raw, &got) && got == raw;
+    if (dec) close(dec);
+    wchar_t file[MAX_PATH + 64] = {};
+    bool written = false;
+    if (unpacked && GetTempPathW(MAX_PATH, file))
+    {
+        const size_t len = wcslen(file);
+        for (int attempt = 0; attempt < 2 && !written; attempt++)
+        {
+            if (!attempt) swprintf(file + len, 64, L"x90_menu_%llu.dll", (unsigned long long)raw);
+            else swprintf(file + len, 64, L"x90_menu_%llu_%lu.dll", (unsigned long long)raw, GetCurrentProcessId());
+            WIN32_FILE_ATTRIBUTE_DATA fa;
+            if (GetFileAttributesExW(file, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == (DWORD)raw && !fa.nFileSizeHigh)
+            { written = true; break; } // already there from an earlier load
+            HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f == INVALID_HANDLE_VALUE) continue; // in use by another game: a name of our own
+            DWORD w = 0;
+            written = ::WriteFile(f, out, (DWORD)raw, &w, nullptr) && w == (DWORD)raw;
+            CloseHandle(f);
+        }
+    }
+    if (out) VirtualFree(out, 0, MEM_RELEASE);
+    if (!written || !LoadLibraryW(file))
+    {
+        Print("[The in-game menu couldn't start (%s).]\n", !unpacked ? "unpacking it failed" : !written ? "couldn't write it to %TEMP%" : "loading it failed");
+        UnmapViewOfFile(b);
+        CloseHandle(map);
+        return;
+    }
+    g_menu = b;
+    g_menuMap = map;
+    char key[64] = "?";
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    const bool ext = (vk >= 0x21 && vk <= 0x2E) || vk == 0x90 || vk == 0x91; // nav keys, Num/Scroll Lock
+    if (!sc || !GetKeyNameTextA((LONG)((sc << 16) | (ext ? 1u << 24 : 0)), key, sizeof(key))) snprintf(key, sizeof(key), "key 0x%X", vk);
+    Print("[In-game menu: press %s in the game to show or hide it]\n", key);
+#endif
+}
+
+// Unloading: the menu agent unhooks and unloads itself once this DLL is gone.
+inline void StopMenu()
+{
+#ifdef MEMHOOK_HAS_MENU
+    if (g_menu) { g_menu->menu = 0; g_menu->stop = 1; UnmapViewOfFile(g_menu); g_menu = nullptr; }
+    if (g_menuMap) { CloseHandle(g_menuMap); g_menuMap = nullptr; }
+#endif
 }
 } // namespace alone
 
@@ -2213,6 +2346,7 @@ inline DWORD WorkerBody()
     {
         // Nobody to press Run or switch the script on: do both once, now.
         if (shield::g_unloading) return 0;
+        alone::StartMenu();
         strcpy_s(blk->args, "@x90:enable");
         runArgs();
         if (HasMain() || HasOnRun()) { blk->args[0] = 0; runArgs(); }
@@ -2278,6 +2412,7 @@ inline void UnloadSelf()
         VirtualProtect((void*)slot, 8, old, &old);
     }
     if (g_alone) alone::Disarm(); // and the game's code is back as it was
+    if (g_alone) alone::StopMenu();
     // Game threads already in a HOOK finish it (up to 3 s); one that just passed a slot reaches the
     // dispatch, sees g_unloading and goes on to the game's code.
     for (int i = 0; i < 3000 && g_inside; i++) Sleep(1);

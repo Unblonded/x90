@@ -270,7 +270,7 @@
   <!-- Compress what res\app.rc embeds (about 3.6 MB -> 1.4 MB). x90 unpacks it with the same codec at run time. -->
   <ItemGroup>
     <PackedResource Include="$(OutDir)veh_agent.dll;$(OutDir)unity_agent.dll;$(OutDir)overlay_agent.dll;$(OutDir)net_agent.dll" />
-    <PackedResource Include="res\MonaspaceArgonFrozen-Regular.ttf;src\code\cpphook_ipc.h;src\code\memhook.h" />
+    <PackedResource Include="res\MonaspaceArgonFrozen-Regular.ttf;src\code\cpphook_ipc.h;src\code\memhook.h;src\code\overlay_ipc.h" />
   </ItemGroup>
   <Target Name="PackResources" BeforeTargets="ResourceCompile">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)tools\pack_res.ps1&quot; -Dest &quot;$(IntDir)res&quot; -Files &quot;@(PackedResource->'%(FullPath)')&quot;" />

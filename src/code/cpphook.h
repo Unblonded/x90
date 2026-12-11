@@ -110,7 +110,10 @@ public:
     // always searched.
     // smallDll: link the C runtime dynamically (/MD, about 40 KB instead of 175 KB), so the DLL only loads in
     // games that have the VC++ runtime (vcruntime140.dll) themselves.
-    struct BuildOptions { std::string includeDirs, libDirs, libs; bool warnings = true; bool smallDll = false; }; // warnings off: /W0
+    struct BuildOptions { std::string includeDirs, libDirs, libs; bool warnings = true; bool smallDll = false; int menuKey = 0x2D; }; // warnings off: /W0; menuKey: the in-game menu's key in <name>.dll
+    // Writes the in-game menu's key into a built script DLL (used when it's loaded without x90). False
+    // if the file can't be changed (loaded in a game) or isn't a script DLL.
+    static bool SetDllMenuKey(const std::string& dll, int vk);
     static void SetBuildOptions(const BuildOptions& o);
     static BuildOptions GetBuildOptions();
 

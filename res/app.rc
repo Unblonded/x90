@@ -18,6 +18,8 @@
 // The headers a C++ hook's code includes (CppHook writes them next to it before compiling).
 104 RCDATA "cpphook_ipc.h.lz"
 105 RCDATA "memhook.h.lz"
+// The in-game menu's shared block, for a script DLL loaded without x90 (memhook.h StartMenu).
+108 RCDATA "overlay_ipc.h.lz"
 
 // The FPS / stats overlay's agent (OverlayHost in src/code/overlay.cpp), same arrangement.
 106 RCDATA "overlay_agent.dll.lz"

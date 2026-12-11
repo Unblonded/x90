@@ -56,3 +56,5 @@ std::string ResourceText(int resourceId);
 
 // An RCDATA resource's bytes, unpacked if the build compressed it (tools/pack_res.ps1). False if missing.
 bool ResourceBytes(int resourceId, std::vector<uint8_t>& out);
+// A resource as stored (still packed, when it is). False if it isn't there.
+bool ResourceRaw(int resourceId, const uint8_t*& data, size_t& size);

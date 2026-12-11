@@ -140,6 +140,10 @@ private:
     void DrawCppHooks();                     // the "C++ Hooks" window: compile, inject, run live C++
     void DrawCompilerSetup();                // no compiler: set up the built-in one, or get Build Tools
     void ShowBuiltDll(const std::string& dll); // Explorer at a script's built DLL (or the builds folder)
+    // The "DLL" button by a script: its built DLL's folder, and the in-game menu key baked into it.
+    void DrawBuiltDllButton(const std::string& dll, const char* noDllTip);
+    static const char* MenuKeyName(int vk);
+    static bool MenuKeyCombo(const char* id, int& vk); // true when changed
     void OpenCppHooks(uint64_t entry);       // open it with a HOOK at `entry` added to the code
     void DrawAobScan();
     void DrawAobScanTab();
@@ -374,6 +378,7 @@ private:
     bool m_cppOutputOut = false;           // output shown in its own (dockable) window
     int m_cppOutPx = 150;                  // height of the output under the editor (unscaled pixels; drag to resize)
     std::string m_cppIncludeDirs, m_cppLibDirs, m_cppLibs; // extra build folders/libraries (';'-separated)
+    int m_dllMenuKey = 0x2D;        // the in-game menu's key in built script DLLs, when loaded without x90 (Insert)
     bool m_cppSmallDll = false;     // Settings > C++ Hooks: build with /MD (small, needs the VC++ runtime in the game)
     bool m_cppWarnings = true;      // Settings > C++ Hooks: compile with /W3 (on) or /W0 (off)
     bool m_cppLiveCheck = true;     // Settings > C++ Hooks: check the code in the background while typing
