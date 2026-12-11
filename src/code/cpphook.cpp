@@ -727,6 +727,9 @@ bool CppHook::Compile(const std::string& source, std::string& dllPath, std::stri
         return false;
     }
     if (!m_standaloneNotes.empty()) log += m_standaloneNotes;
+    // Compile (F7) only checks the code: it has no HOOK sites (they come from attaching), so it must not
+    // replace <name>.dll, which would then load without its HOOKs.
+    if (m_checkOnly) return true;
     // Keep the last good build as <name>.dll beside it, to use outside x90 (user_N.dll files come and go).
     const std::string stable = m_buildDir + "\\" + m_buildDir.substr(m_buildDir.find_last_of('\\') + 1) + ".dll";
     if (CopyFileA(dllPath.c_str(), stable.c_str(), FALSE))

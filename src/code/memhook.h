@@ -2112,9 +2112,10 @@ inline DWORD WorkerBody()
     using namespace cpphookipc;
     wchar_t name[64];
     MappingName(GetCurrentProcessId(), MEMHOOK_CHANNEL, name, 64);
-    // The host creates the mapping before injecting us; open it (retry briefly in case we beat it).
+    // x90 creates the mapping before injecting us, so it's there at once; the short retry only covers
+    // a slow start. Without it another tool loaded us, and the HOOKs go in by themselves right after.
     HANDLE map = nullptr;
-    for (int i = 0; i < 200 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) shield::Nap(shield::g_own[0], 10); }
+    for (int i = 0; i < 20 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) shield::Nap(shield::g_own[0], 10); }
     Block* blk = nullptr;
     if (map)
     {
