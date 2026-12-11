@@ -2217,6 +2217,15 @@ void App::DrawMenuBar()
         ImGui::SeparatorText("Scripting");
         tool(m_showCppHook, kWinCppHook);
         tool(m_showScriptGui, kWinScriptGui);
+        if (ImGui::MenuItem(ICON_PACKAGE "  x90 master (projects)"))
+        {
+            // The project IDE: this same exe, in a window of its own.
+            wchar_t self[MAX_PATH * 2];
+            const DWORD n = GetModuleFileNameW(nullptr, self, (DWORD)std::size(self));
+            ShellExecuteW(nullptr, L"open", std::wstring(self, n).c_str(), L"--master", nullptr, SW_SHOWNORMAL);
+        }
+        ImGui::SetItemTooltip("An IDE for scripts too big for one tab: a folder of .cpp and .h files built\n"
+                              "into one DLL (HOOKs, menu and all) that loads with any injector.");
         ImGui::SeparatorText("Game data");
         tool(m_showStructs, kWinStruct);
         tool(m_showUnity, kWinUnity);
@@ -5089,28 +5098,6 @@ void App::CppHookInOwnTab(uint64_t address, const std::string& expr)
     m_cppLog += "[new tab for HOOK(\"" + expr + "\") - edit it, then F5]\n";
     m_cppScrollLog = true;
 }
-
-namespace
-{
-// Does the first instruction in `code` move rsp (push, pop, sub/add rsp, leave, ret, mov rsp, ...)?
-// A HOOK must not Skip() such an instruction: the rest of the function would see a stack that is
-// off by a few bytes and crash. A call is fine: it pushes and the callee's ret pops.
-bool SkipMovesStack(const std::vector<uint8_t>& code)
-{
-    if (code.empty()) return false;
-    ZydisDecoder dec = MakeDecoder(true);
-    ZydisDecodedInstruction ins;
-    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code.data(), code.size(), &ins, ops))) return false;
-    if (ins.meta.category == ZYDIS_CATEGORY_CALL) return false;
-    for (int i = 0; i < ins.operand_count; i++)
-        if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER && (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
-            (ops[i].reg.value == ZYDIS_REGISTER_RSP || ops[i].reg.value == ZYDIS_REGISTER_ESP ||
-             ops[i].reg.value == ZYDIS_REGISTER_SP))
-            return true;
-    return false;
-}
-} // namespace
 
 bool App::CppIsAobHook(const std::string& expr)
 {

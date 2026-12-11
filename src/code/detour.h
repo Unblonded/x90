@@ -73,6 +73,11 @@ public:
     bool InstallHook(const Process& proc, uint64_t entry, uint64_t hookFn, uint64_t& trampoline,
                      std::string& error, const char* kind = "C++ hook");
     bool SetHookTarget(const Process& proc, uint64_t entry, uint64_t hookFn);
+    // What InstallHook would take at `entry`, without changing anything: the whole instructions it would
+    // move (at least `minLen` bytes, read from the game) and the length of the first one. For a DLL that
+    // hooks by itself (x90 master bakes these into the build).
+    static bool PlanHook(const Process& proc, uint64_t entry, size_t minLen, std::vector<uint8_t>& original,
+                         size_t& firstLen, std::string& error);
 
     void SetEnabled(const Process& proc, uint64_t entry, bool enabled);
     void Remove(const Process& proc, uint64_t entry);  // restores original, frees the cave
@@ -108,5 +113,7 @@ size_t JumpSize(bool x64);
 struct StolenFixup { uint32_t field = 0, next = 0; int64_t target = 0; };
 // Lists the fields InstallHook's relocation rewrites in `code`, and whether it falls through (doesn't end
 // in a jmp / ret). C++ scripts bake this into their DLL so it can hook by itself outside x90.
+// Does the first instruction in `code` move rsp (push, pop, sub rsp, ret, ...)? Skipping it would unbalance the stack.
+bool SkipMovesStack(const std::vector<uint8_t>& code);
 bool DescribeStolen(const std::vector<uint8_t>& code, std::vector<StolenFixup>& fixups, bool& fallsThrough,
                     std::string& error);

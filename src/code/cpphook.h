@@ -103,7 +103,8 @@ public:
     // Parses `source` with the compiler (cl /Zs: no code is generated, nothing is linked or injected) and
     // returns its raw output. Blocks for a second or so: worker threads only. False if cl couldn't run
     // (or was stopped after a minute without finishing).
-    bool CheckSyntax(const std::string& source, std::string& output, std::string& file);
+    // `extraIncludes`: more ';'-separated header folders (a project's own).
+    bool CheckSyntax(const std::string& source, std::string& output, std::string& file, const std::string& extraIncludes = "");
 
     // Extra folders and libraries for every build, ';'-separated (Settings > C++ Hooks). The common
     // Windows libraries (user32, gdi32, ...) are always linked, and %APPDATA%\x90\include and \lib are
@@ -116,6 +117,38 @@ public:
     static bool SetDllMenuKey(const std::string& dll, int vk);
     static void SetBuildOptions(const BuildOptions& o);
     static BuildOptions GetBuildOptions();
+
+    // Where a HOOK goes, for a DLL that hooks by itself: enough to bake into memhook_sites.h, without the
+    // game (x90 master keeps these between builds, so a project builds with its HOOKs when the game is closed).
+    struct SiteRecipe
+    {
+        std::string expr, module;
+        uint64_t rva = 0, moduleSize = 0;
+        std::vector<uint8_t> original; // the whole instructions the hook's jump replaces
+        uint32_t firstLen = 0;         // the hooked instruction's length
+        uint32_t flags = 0;            // cpphookipc::kSite*
+    };
+    // A detoured site -> its recipe. False with `why` when it can't work without x90.
+    static bool DescribeSite(const Process& proc, const Site& s, SiteRecipe& out, std::string& why);
+    // memhook_sites.h for these recipes. Notes the ones it leaves out in `notes`.
+    static std::string SitesHeader(const std::vector<SiteRecipe>& recipes, std::string& notes);
+
+    // A whole project (x90 master): every source file compiled into one DLL. Blocks: worker threads only.
+    struct ProjectBuild
+    {
+        std::string dir;                  // the project folder; sources are relative to it
+        std::vector<std::string> sources; // .cpp / .c files
+        std::string objDir;               // intermediates (created)
+        std::string outDll;               // the finished DLL
+        std::string sitesHeader;          // memhook_sites.h (SitesHeader)
+        std::string includeDirs, libDirs, libs, defines; // the project's own (';'-separated; relative to dir)
+        bool usesGui = false;             // carry the in-game menu (UsesScriptGui)
+        BuildOptions opt;
+    };
+    // `log` keeps the compiler's "file(line): error ..." lines as they are.
+    bool BuildProject(const ProjectBuild& pb, std::string& log);
+    // Does this code draw script GUI (Checkbox, SliderInt, ...)? Then its DLL carries the in-game menu.
+    static bool UsesScriptGui(const std::string& source);
 
 private:
     void ApplyWorker(std::vector<Site> sites, std::string source, std::string sitesHeader);
@@ -173,6 +206,8 @@ public:
     // Call every frame the editor is drawn (cheap). Starts a check of `source` once it has been the same
     // for `idleMs` and differs from the last one checked.
     void Update(const std::string& source, unsigned idleMs = 900);
+    // More header folders for the check (a project's, and the file's own folder). ';'-separated.
+    void SetIncludeDirs(const std::string& dirs) { std::lock_guard<std::mutex> l(m_lock); m_extraIncludes = dirs; }
     std::vector<Diag> Diags() const; // from the last finished check
     bool Checking() const { return m_busy.load(); }
 
@@ -183,7 +218,7 @@ private:
     CppHook m_hook;                 // its compiler environment and a scratch folder of its own
     mutable std::mutex m_lock;
     std::vector<Diag> m_diags;
-    std::string m_pending, m_checked;
+    std::string m_pending, m_checked, m_extraIncludes;
     unsigned long long m_changedAt = 0;
     std::thread m_thread;
     std::atomic<bool> m_busy{ false };

@@ -771,13 +771,21 @@ struct Registrar
 #define HOOK(expr) MEMHOOK_DEFINE(expr, MEMHOOK_CAT(memhook_hook_, __COUNTER__))
 
 // Entry points. /alternatename makes each optional: leave one out and it falls back to an empty default.
+// A project of several .cpp files (x90 master) defines MEMHOOK_NO_IMPL in all of them and includes this
+// header once more without it (x90_main.cpp), so these definitions, DllMain and the entry point exist once.
 extern "C" void OnRun(const char* args);
+extern "C" int memhook_UserMain(int argc, char** argv);
+extern "C" void OnEnable();
+extern "C" void OnDisable();
+extern "C" void memhook_DefaultOnRun(const char*);
+extern "C" int memhook_NoMain(int, char**);
+extern "C" void memhook_DefaultOnToggle();
+#ifndef MEMHOOK_NO_IMPL
 extern "C" void memhook_DefaultOnRun(const char*) {}
 #pragma comment(linker, "/alternatename:OnRun=memhook_DefaultOnRun")
 // int main(int argc, char** argv) - or int main() - runs on Run (F6) like a program's main. It can't be
 // declared here (main can't be declared twice with different parameters), so it is reached through
 // memhook_UserMain: that name falls back to `main`, and `main` (if the code has none) to memhook_NoMain.
-extern "C" int memhook_UserMain(int argc, char** argv);
 extern "C" __declspec(noinline) int memhook_NoMain(int, char**)
 {
     static volatile int unique = 0x6D61696E; // a body of its own, so the linker never folds it into another function
@@ -785,11 +793,10 @@ extern "C" __declspec(noinline) int memhook_NoMain(int, char**)
 }
 #pragma comment(linker, "/alternatename:memhook_UserMain=main")
 #pragma comment(linker, "/alternatename:main=memhook_NoMain")
-extern "C" void OnEnable();
-extern "C" void OnDisable();
 extern "C" void memhook_DefaultOnToggle() {}
 #pragma comment(linker, "/alternatename:OnEnable=memhook_DefaultOnToggle")
 #pragma comment(linker, "/alternatename:OnDisable=memhook_DefaultOnToggle")
+#endif // MEMHOOK_NO_IMPL
 #ifndef MEMHOOK_CHANNEL
 #define MEMHOOK_CHANNEL 0 // x90 passes /DMEMHOOK_CHANNEL=<n> for cheat-table scripts
 #endif
@@ -2422,6 +2429,7 @@ inline void UnloadSelf()
 }
 } // namespace memhook
 
+#ifndef MEMHOOK_NO_IMPL
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
 {
     // FreeLibrary while the game runs on (not the game exiting): unhook and stop everything of ours.
@@ -2467,3 +2475,4 @@ extern "C" BOOL WINAPI memhook_Entry(HINSTANCE h, DWORD reason, LPVOID reserved)
     }
     return call.ok;
 }
+#endif // MEMHOOK_NO_IMPL

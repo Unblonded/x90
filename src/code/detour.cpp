@@ -224,6 +224,37 @@ std::vector<uint8_t> MakeJump(uint64_t from, uint64_t to, bool x64)
     return j;
 }
 
+bool DetourManager::PlanHook(const Process& proc, uint64_t entry, size_t minLen, std::vector<uint8_t>& original,
+                             size_t& firstLen, std::string& error)
+{
+    if (!proc.IsOpen() || !proc.Is64()) { error = "Scripts need a 64-bit game."; return false; }
+    DetourManager none; // no detours of its own: nothing to overlap
+    size_t len = 0;
+    if (!none.StealLength(proc, entry, minLen, len, error)) return false;
+    original.resize(len);
+    if (!proc.ReadExact(entry, original.data(), len)) { error = "Could not read the code at " + Hex(entry); return false; }
+    ZydisDecoder dec = MakeDecoder(true);
+    ZydisDecodedInstruction ins;
+    firstLen = ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&dec, nullptr, original.data(), len, &ins)) ? ins.length : len;
+    return true;
+}
+
+bool SkipMovesStack(const std::vector<uint8_t>& code)
+{
+    if (code.empty()) return false;
+    ZydisDecoder dec = MakeDecoder(true);
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code.data(), code.size(), &ins, ops))) return false;
+    if (ins.meta.category == ZYDIS_CATEGORY_CALL) return false; // it pushes and the callee's ret pops
+    for (int i = 0; i < ins.operand_count; i++)
+        if (ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER && (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+            (ops[i].reg.value == ZYDIS_REGISTER_RSP || ops[i].reg.value == ZYDIS_REGISTER_ESP ||
+             ops[i].reg.value == ZYDIS_REGISTER_SP))
+            return true;
+    return false;
+}
+
 bool DetourManager::StealLength(const Process& proc, uint64_t addr, size_t min, size_t& len, std::string& error)
 {
     ZydisDecoder dec = MakeDecoder(proc.Is64());

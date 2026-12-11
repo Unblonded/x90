@@ -31,6 +31,8 @@
 #define ICON_COPY         "\xee\xa3\x88" // U+E8C8
 #define ICON_SAVE         "\xee\x9d\x8e" // U+E74E
 #define ICON_OPEN         "\xee\xa3\xa5" // U+E8E5
+#define ICON_FOLDER       "\xee\xa2\xb7" // U+E8B7
+#define ICON_FOLDER_OPEN  "\xee\xa0\xb8" // U+E838
 #define ICON_ADD          "\xee\x9c\x90" // U+E710
 #define ICON_SETTINGS     "\xee\x9c\x93" // U+E713
 #define ICON_PIN          "\xee\x9c\x98" // U+E718

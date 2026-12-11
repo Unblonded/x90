@@ -108,6 +108,10 @@ struct CodeAssist
 };
 bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine = 0,
                 bool scrollToMark = false, const CodeAssist* assist = nullptr);
+// Puts the caret of the editor drawn with this `id` on `line` (1-based) and scrolls there, next time it's drawn.
+void CodeEditorGoTo(const char* id, int line);
+// Where the caret was the last time that editor had the keyboard (1-based). False if it never had it.
+bool CodeEditorCaret(const char* id, int& line, int& column);
 
 // The custom title bar (the main menu bar doubles as the window caption). The UI writes this
 // each frame, in screen pixels; the window procedure reads it to answer WM_NCHITTEST.

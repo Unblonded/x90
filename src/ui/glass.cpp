@@ -965,6 +965,9 @@ struct GotoRequest
     int pos = -1;
 };
 GotoRequest g_goto;
+struct GotoLineRequest { std::string id; int line = 0; };
+GotoLineRequest g_gotoLine;                              // CodeEditorGoTo
+std::unordered_map<std::string, std::pair<int, int>> g_carets; // CodeEditorCaret: editor id -> line, column
 float g_mouseStill = 0.f; // seconds the mouse has rested (hover tooltips wait a moment)
 
 // Line commands, like other code editors. They work on every line the selection touches (or the caret's).
@@ -1276,6 +1279,17 @@ void PosOf(const std::string& text, int pos, int& row, float& x)
 }
 } // namespace
 
+void CodeEditorGoTo(const char* id, int line) { g_gotoLine = { id, line }; }
+
+bool CodeEditorCaret(const char* id, int& line, int& column)
+{
+    auto it = g_carets.find(id);
+    if (it == g_carets.end()) return false;
+    line = it->second.first;
+    column = it->second.second;
+    return true;
+}
+
 bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang, ImFont* mono, int markLine,
                 bool scrollToMark, const CodeAssist* assist)
 {
@@ -1455,6 +1469,24 @@ bool CodeEditor(const char* id, std::string& text, const ImVec2& size, int lang,
     if (wasActive)
         if (ImGuiInputTextState* st = ImGui::GetInputTextState(editId))
             curBefore = ImClamp(st->GetCursorPos(), 0, (int)text.size());
+    // Where the caret is, for CodeEditorCaret (a status bar's Ln / Col).
+    if (curBefore >= 0)
+    {
+        int ln = 1, ls = 0;
+        for (int i = 0; i < curBefore; i++)
+            if (text[i] == '\n') { ln++; ls = i + 1; }
+        g_carets[id] = { ln, curBefore - ls + 1 };
+    }
+    // A go-to asked for from outside (CodeEditorGoTo): focus the box; the caret moves once it's active.
+    if (g_gotoLine.line > 0 && g_gotoLine.id == id)
+    {
+        int pos = 0;
+        for (int l = 1; l < g_gotoLine.line && pos < (int)text.size(); pos++)
+            if (text[pos] == '\n') l++;
+        g_goto = { editId, pos };
+        if (!wasActive) ImGui::ActivateItemByID(editId);
+        g_gotoLine = {};
+    }
 
     const float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth() + ImGui::GetScrollMaxX();
     // The line being edited, faintly.

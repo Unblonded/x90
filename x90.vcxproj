@@ -87,6 +87,7 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\app\app.cpp" />
+    <ClCompile Include="src\master\master.cpp" />
     <ClCompile Include="src\app\structs.cpp" />
     <ClCompile Include="src\app\structview.cpp" />
     <ClCompile Include="src\app\graph.cpp" />
@@ -186,6 +187,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\app\app.h" />
+    <ClInclude Include="src\app\appshell.h" />
+    <ClInclude Include="src\master\master.h" />
     <ClInclude Include="src\ui\hexview.h" />
     <ClInclude Include="src\core\target.h" />
     <ClInclude Include="src\scan\scanner.h" />

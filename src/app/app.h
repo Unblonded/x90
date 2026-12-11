@@ -1,5 +1,6 @@
 #pragma once
 #include "code/decompiler.h"
+#include "app/appshell.h"
 #include "code/detour.h"
 #include "code/embedded.h"
 #include "code/cpphook.h"
@@ -87,17 +88,18 @@ struct TraceWindow
     bool Running() const { return slot >= 0; }
 };
 
-class App
+class App : public AppShell
 {
+    friend class MasterApp; // x90 master shares the docs lookup and the menu-key picker
 public:
-    void Init(void* hwnd, ImFont* uiFont, ImFont* monoFont);
-    void Frame();
-    bool WantsQuit() const { return m_quit; }
+    void Init(void* hwnd, ImFont* uiFont, ImFont* monoFont) override;
+    void Frame() override;
+    bool WantsQuit() const override { return m_quit; }
     // Exit asked for (menu, close button, Alt+F4): asks first when the cheat table has unsaved changes.
-    void RequestQuit();
+    void RequestQuit() override;
     // Every pass of the message loop, drawn or not: global hotkeys, and freezes while minimized.
-    void Background();
-    void FlushPendingSaves(); // on exit: writes the debounced saves (C++ tabs, structs, hotkeys) now
+    void Background() override;
+    void FlushPendingSaves() override; // on exit: writes the debounced saves (C++ tabs, structs, hotkeys) now
 
 private:
     void DrawMenuBar();
@@ -417,7 +419,7 @@ private:
                  bool scrollToMark = false);
     Glass::CodeAssist m_codeAssist;        // C++ boxes: module names to complete, HOOK line hover
     std::map<std::string, std::unique_ptr<CppLinter>> m_linters; // background error check, per C++ box
-    std::string CodeDoc(const std::string& name); // the hook docs' summary for an API name
+    static std::string CodeDoc(const std::string& name); // the hook docs' summary for an API name
     // Ctrl+click on a name from a header: a read-only view of the header around its declaration.
     struct HeaderPeek { bool open = false; std::string path, text; int line = 0, first = 1; bool scroll = false; };
     HeaderPeek m_peek;

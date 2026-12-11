@@ -1,5 +1,6 @@
 // x90 - Dear ImGui + DirectX 11 front end.
 #include "app/app.h"
+#include "master/master.h"
 
 #include "imgui.h"
 #include "imgui_internal.h" // ImTextCharFromUtf8
@@ -20,6 +21,9 @@
 #pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "dwmapi.lib")
 #include <algorithm>
+#include <memory>
+#include <shellapi.h>
+#include <shobjidl.h>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -218,7 +222,9 @@ static void DrawNeedleGlyph(unsigned char* dst, int pitch, int size)
         }
 }
 
-static App* g_app = nullptr;
+static AppShell* g_app = nullptr;
+// x90.exe --master [project]: x90 master, the project IDE, in its own window and process.
+static bool g_master = false;
 static HWND g_hwnd = nullptr;
 static const float* g_clear = nullptr;
 static bool g_inFrame = false;    // a frame is being built (WndProc must not start another)
@@ -528,6 +534,19 @@ static void ApplyTheme(float scale)
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 {
+    std::wstring masterProject;
+    {
+        int argc = 0;
+        if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc))
+        {
+            for (int i = 1; i < argc; i++)
+                if (!_wcsicmp(argv[i], L"--master")) g_master = true;
+                else if (g_master && masterProject.empty()) masterProject = argv[i];
+            LocalFree(argv);
+        }
+    }
+    // Its own taskbar button, apart from x90's.
+    if (g_master) SetCurrentProcessExplicitAppUserModelID(L"x90.master");
     ImGui_ImplWin32_EnableDpiAwareness();
     float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
 
@@ -548,7 +567,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     int winW = (int)std::min(1600 * dpi, workW * 0.92f), winH = (int)std::min(950 * dpi, workH * 0.92f);
     // Without a redirection bitmap the window's pixels come only from DirectComposition.
     const bool wantGlass = SupportsSystemBackdrop();
-    HWND hwnd = CreateWindowExW(wantGlass ? WS_EX_NOREDIRECTIONBITMAP : 0, wc.lpszClassName, L"x90",
+    HWND hwnd = CreateWindowExW(wantGlass ? WS_EX_NOREDIRECTIONBITMAP : 0, wc.lpszClassName, g_master ? L"x90 master" : L"x90",
                                 WS_OVERLAPPEDWINDOW, work.left + (workW - winW) / 2, work.top + (workH - winH) / 2, winW,
                                 winH, nullptr, nullptr, wc.hInstance, nullptr);
 
@@ -607,7 +626,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             if (GetFileAttributesW(old) != INVALID_FILE_ATTRIBUTES) return DataPathUtf8(L"config.ini", old);
         return DataPathUtf8(L"config.ini");
     }();
-    io.IniFilename = iniPath.c_str();
+    static const std::string masterIni = DataPathUtf8(L"master_layout.ini");
+    io.IniFilename = g_master ? masterIni.c_str() : iniPath.c_str();
 
     ApplyTheme(dpi);
 
@@ -654,7 +674,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             ICON_ERROR, ICON_CHECK, ICON_LAYERS, ICON_EYE, ICON_EDIT, ICON_WIN_MIN, ICON_WIN_MAX, ICON_WIN_RESTORE, ICON_WIN_CLOSE,
             ICON_KEYBOARD, ICON_FILTER, ICON_FINGERPRINT, ICON_POINTER, ICON_CHART, ICON_SPEED, ICON_MONITOR,
             ICON_PACKAGE, ICON_TEXT, ICON_SLIDERS, ICON_PAGE, ICON_BOOKS, ICON_BOOKMARK, ICON_CHEVRON_DOWN, ICON_BREAKPOINT,
-            ICON_LOCK, ICON_ARROW_UP, ICON_ARROW_DOWN, ICON_GLOBE,
+            ICON_LOCK, ICON_ARROW_UP, ICON_ARROW_DOWN, ICON_GLOBE, ICON_FOLDER, ICON_FOLDER_OPEN,
         };
         ImFontGlyphRangesBuilder rb;
         for (const char* s : kIcons) rb.AddText(s);
@@ -803,7 +823,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             p += n;
         }
         while (!clean.empty() && clean.back() == ' ') clean.pop_back();
-        clean = clean.empty() ? std::string("x90") : clean + " - x90";
+        const char* app = g_master ? "x90 master" : "x90";
+        clean = clean.empty() ? std::string(app) : clean + " - " + app;
         setWindowTitle(vp, clean.c_str());
     };
     // Docking a panel back released its swap chain while the window was still on screen (black for a
@@ -820,7 +841,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         destroyRendererWindow(vp);
     };
 
-    App app;
+    std::unique_ptr<AppShell> appPtr;
+    if (g_master) appPtr = std::make_unique<MasterApp>(WideToUtf8(masterProject.c_str()));
+    else appPtr = std::make_unique<App>();
+    AppShell& app = *appPtr;
     app.Init(hwnd, uiFont, monoFont);
     g_app = &app;
     g_hwnd = hwnd;
