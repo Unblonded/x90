@@ -51,7 +51,50 @@ HOOK("game.exe+3000") {                      // Player::Update, every frame
 Two controls with the same visible text need different labels: ImGui hides everything after `##`, so `"Enabled##ammo"` and `"Enabled##hp"` both show as *Enabled*.
 
 ### Notes
-A control only exists once the line that declares it has run. Controls declared in a HOOK appear when the game first reaches it; declare them in `OnEnable` / `OnRun` / a global constructor if they should show up straight away.
+A control only exists once the line that declares it has run. Controls declared in a HOOK appear when the game first reaches it; declare them in `SetUpMenu` (or `OnEnable` / `OnRun`) if they should show up straight away.
+
+## Controls tied to variables (SetUpMenu)
+keywords: setupmenu bind bound variable pointer bool imgui style checkbox &x menu setup
+summary: Checkbox("God mode", &god) ties a control to your own variable, ImGui style; SetUpMenu runs once at load.
+see: Script GUI overview, Checkbox / SliderInt / SliderFloat
+
+### Details
+Like Dear ImGui, each control also takes a pointer to a variable of yours. The control and the variable then stay the same both ways: ticking the box sets the variable, and setting the variable in code ticks the box (x90 copies changes every few milliseconds).
+
+```text
+Checkbox(label, &b)                 bool or int
+SliderInt(label, &i, min, max)      int
+SliderFloat(label, &f, min, max)    float
+InputInt(label, &i)                 int
+InputFloat(label, &f)               float
+Combo(label, &i, "A\0B\0C\0")       int: the chosen item's index
+```
+
+The variable's own value is the control's starting value. After a rebuild (F5) the variable takes the user's last choice again. The variable has to outlive the call: a global or a `static`, never a local. Each returns the current value.
+
+Write `void SetUpMenu()` and x90 calls it once when the script loads, before `OnEnable`, so the menu is there from the start. It is optional, like `OnEnable`.
+
+### Example
+```cpp
+#include "memhook.h"
+using namespace memhook;
+
+bool doubleGold = false;
+int  bonus = 0;
+
+void SetUpMenu()
+{
+    Header("Gold");
+    Checkbox("Double gold", &doubleGold);
+    SliderInt("Bonus", &bonus, 0, 500);
+}
+
+HOOK("TestGame.exe+35E6")   // add eax, ecx in AddGold: eax = gold, ecx = amount
+{
+    if (doubleGold) ctx.rcx = ctx.rax;   // gold + gold
+    ctx.rcx += bonus;
+}
+```
 
 ## Checkbox / SliderInt / SliderFloat
 keywords: checkbox slider int float range toggle bool

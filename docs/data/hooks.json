@@ -71,7 +71,7 @@
     },
     {
      "title": "Where the DLL goes",
-     "body": "Every build goes to `%APPDATA%\\x90\\builds\\<name>`, named after the script's tab (or its cheat-table entry). The last good build is kept there as `<name>.dll`, so you can use it outside x90 too, for example to inject it with another tool. The output shows its full path after each build, and the *DLL* button opens the folder with it selected. The numbered `user_N.dll` files beside it are the builds x90 hot-swaps between; they're cleaned up once no game has them loaded."
+     "body": "Every build goes to `%APPDATA%\\x90\\builds\\<name>`, named after the script's tab (or its cheat-table entry). The last good build is kept there as `<name>.dll`, so you can use it outside x90 too, for example to inject it with another tool. Loaded that way, the DLL installs its HOOKs by itself (x90 builds in each one's module, offset and original bytes), then runs `OnEnable()` and `main` / `OnRun` once. `Print` output goes to the debugger (DebugView) and to `<name>.log` beside the DLL. The HOOKs only go in if the game's code there is the same as when you built it: rebuild after a game update. Script GUI controls keep their starting values, since there's no x90 to show them. The output shows its full path after each build, and the *DLL* button opens the folder with it selected. The numbered `user_N.dll` files beside it are the builds x90 hot-swaps between; they're cleaned up once no game has them loaded."
     }
    ],
    "see": [
@@ -1702,7 +1702,7 @@
    "syntax": "",
    "details": "Every Script GUI function **declares a control by its label and returns its current value**. The first call with a label creates the control; every later call with the same label returns the same control. So the natural way to use them is right where the value is needed:\n\n```cpp\nHOOK(\"game.exe+1A2B30\") {\n    if (Checkbox(\"God mode\")) ctx.Skip();\n}\n```\n\nThe controls appear in x90's **Script GUI** window (*Tools > Script GUI*), grouped by script when several scripts have controls. *Show in the game* loads a small overlay DLL that draws the same controls in a menu over the game (Direct3D 11 games), toggled by a key you choose (Insert by default; Home, End, F1-F12, Pause and others are offered). Both views edit the same values.\n\nHow it works: each control is a slot in the shared memory block between x90 and your DLL. x90 renders a Dear ImGui widget for each slot and writes your edits straight into it; your code reads the slot.\n\nLifetime of a control:\n\n```text\ncreated        the first time your code calls it with that label (and the call actually runs)\norder          the order they were first created\nvalue          the initial value goes in once per game run; after that it is the user's\nrebuild (F5)   controls and their values stay; your new code finds them by label\nremoved code   the control stays until the game restarts (it just stops doing anything)\nlimit          192 controls per script; labels up to 47 characters\n```\n\nIf all 192 are in use, a new control isn't added (its function returns a default value) and the output says so once.",
    "example": "HOOK(\"game.exe+3000\") {                      // Player::Update, every frame\n    Header(\"Player\");\n    static int&   god   = Checkbox(\"God mode\");\n    static float& speed = SliderFloat(\"Speed\", 0.5f, 5.0f, 1.0f);\n    static int&   gold  = InputInt(\"Gold to add\", 1000);\n    if (Button(\"Add gold\")) Mem<int>(ctx.rcx + 0x40) += gold;\n    Separator();\n    Mem<float>(ctx.rcx + 0x20) = 7.0f * speed;\n}",
-   "notes": "A control only exists once the line that declares it has run. Controls declared in a HOOK appear when the game first reaches it; declare them in `OnEnable` / `OnRun` / a global constructor if they should show up straight away.",
+   "notes": "A control only exists once the line that declares it has run. Controls declared in a HOOK appear when the game first reaches it; declare them in `SetUpMenu` (or `OnEnable` / `OnRun`) if they should show up straight away.",
    "sections": [
     {
      "title": "Tip",
@@ -1724,6 +1724,30 @@
      "kind": "hooks",
      "id": "toggle-with-a-checkbox",
      "title": "Toggle with a checkbox"
+    }
+   ]
+  },
+  {
+   "id": "controls-tied-to-variables-setupmenu",
+   "title": "Controls tied to variables (SetUpMenu)",
+   "category": "Script GUI",
+   "keywords": "setupmenu bind bound variable pointer bool imgui style checkbox &x menu setup",
+   "summary": "Checkbox(\"God mode\", &god) ties a control to your own variable, ImGui style; SetUpMenu runs once at load.",
+   "syntax": "",
+   "details": "Like Dear ImGui, each control also takes a pointer to a variable of yours. The control and the variable then stay the same both ways: ticking the box sets the variable, and setting the variable in code ticks the box (x90 copies changes every few milliseconds).\n\n```text\nCheckbox(label, &b)                 bool or int\nSliderInt(label, &i, min, max)      int\nSliderFloat(label, &f, min, max)    float\nInputInt(label, &i)                 int\nInputFloat(label, &f)               float\nCombo(label, &i, \"A\\0B\\0C\\0\")       int: the chosen item's index\n```\n\nThe variable's own value is the control's starting value. After a rebuild (F5) the variable takes the user's last choice again. The variable has to outlive the call: a global or a `static`, never a local. Each returns the current value.\n\nWrite `void SetUpMenu()` and x90 calls it once when the script loads, before `OnEnable`, so the menu is there from the start. It is optional, like `OnEnable`.",
+   "example": "#include \"memhook.h\"\nusing namespace memhook;\n\nbool doubleGold = false;\nint  bonus = 0;\n\nvoid SetUpMenu()\n{\n    Header(\"Gold\");\n    Checkbox(\"Double gold\", &doubleGold);\n    SliderInt(\"Bonus\", &bonus, 0, 500);\n}\n\nHOOK(\"TestGame.exe+35E6\")   // add eax, ecx in AddGold: eax = gold, ecx = amount\n{\n    if (doubleGold) ctx.rcx = ctx.rax;   // gold + gold\n    ctx.rcx += bonus;\n}",
+   "notes": "",
+   "sections": [],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-gui-overview",
+     "title": "Script GUI overview"
+    },
+    {
+     "kind": "hooks",
+     "id": "checkbox-sliderint-sliderfloat",
+     "title": "Checkbox / SliderInt / SliderFloat"
     }
    ]
   },
@@ -2011,5 +2035,5 @@
    ]
   }
  ],
- "version": 15
+ "version": 16
 }

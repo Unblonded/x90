@@ -212,7 +212,6 @@ const char* kMainTemplate =
     "void OnEnable()\n"
     "{\n"
     "    Print(\"%NAME% loaded\\n\");\n"
-    "    SetUpMenu();\n"
     "}\n"
     "\n"
     "// Runs when the DLL is unloaded (Shift+F5).\n"
@@ -222,21 +221,27 @@ const char* kMainTemplate =
     "}\n";
 const char* kFeaturesH =
     "#pragma once\n"
-    "// What the project's files share.\n"
+    "// What the project's files share: declare a variable here (extern bool godMode;) to use it in\n"
+    "// another .cpp.\n"
     "\n"
-    "void SetUpMenu();\n";
+    "extern bool godMode;\n"
+    "extern int goldPerPickup;\n";
 const char* kFeaturesCpp =
     "#include \"memhook.h\"\n"
     "#include \"features.h\"\n"
     "using namespace memhook;\n"
     "\n"
-    "// The in-game menu (Insert shows it; Project > Settings picks the key). Each control keeps its value\n"
-    "// for the whole game session: read it the same way anywhere, e.g. if (Checkbox(\"God mode\")) ...\n"
+    "// The menu's controls are tied to these: ticking \"God mode\" in the game sets godMode.\n"
+    "bool godMode = false;\n"
+    "int goldPerPickup = 100;\n"
+    "\n"
+    "// The in-game menu (Insert shows it; Project > Properties > In-Game Menu picks the key). x90 runs\n"
+    "// SetUpMenu once when the DLL loads.\n"
     "void SetUpMenu()\n"
     "{\n"
     "    Header(\"Player\");\n"
-    "    Checkbox(\"God mode\");\n"
-    "    SliderInt(\"Gold per pickup\", 0, 1000, 100);\n"
+    "    Checkbox(\"God mode\", &godMode);\n"
+    "    SliderInt(\"Gold per pickup\", &goldPerPickup, 0, 1000);\n"
     "}\n"
     "\n"
     "// A HOOK runs every time the game reaches that instruction, just before it runs. Put your game's\n"
@@ -244,8 +249,8 @@ const char* kFeaturesCpp =
     "//\n"
     "// HOOK(\"%TARGET%+1A2B30\")\n"
     "// {\n"
-    "//     if (Checkbox(\"God mode\")) ctx.Skip();        // don't run the instruction that takes damage\n"
-    "//     ctx.rax += SliderInt(\"Gold per pickup\", 0, 1000, 100);\n"
+    "//     if (godMode) ctx.Skip();          // don't run the instruction that takes damage\n"
+    "//     ctx.rax += goldPerPickup;\n"
     "// }\n";
 
 std::string Fill(std::string t, const std::string& name, const std::string& target)
@@ -1269,10 +1274,12 @@ const ItemTemplate kTemplates[] = {
       "//\n"
       "// HOOK(\"%TARGET%+1234\")\n// {\n//     ctx.rax += 100;   // change a register\n//     // ctx.Skip();    // don't run the instruction\n// }\n" },
     { "In-Game Menu File (.cpp)", ICON_SLIDERS,
-      "Switches and sliders for the in-game menu. Read them anywhere: if (Checkbox(\"God mode\")) ...", "Menu.cpp",
+      "Switches and sliders for the in-game menu, each tied to a variable: Checkbox(\"God mode\", &godMode).", "Menu.cpp",
       "#include \"memhook.h\"\nusing namespace memhook;\n\n"
-      "// Call this from OnEnable so the controls are in the menu from the start.\nvoid SetUpMenu()\n{\n"
-      "    Header(\"Cheats\");\n    Checkbox(\"God mode\");\n    SliderInt(\"Speed\", 1, 10, 1);\n}\n" },
+      "bool infiniteAmmo = false;\nint speed = 1;\n\n"
+      "// x90 runs SetUpMenu once when the DLL loads (one SetUpMenu per project). Ticking a box sets its variable.\n"
+      "void SetUpMenu()\n{\n    Header(\"Cheats\");\n    Checkbox(\"Infinite ammo\", &infiniteAmmo);\n"
+      "    SliderInt(\"Speed\", &speed, 1, 10);\n}\n" },
     { "Text File (.txt)", ICON_DOC, "A plain text file: notes, addresses, offsets.", "Notes.txt", "" },
 };
 

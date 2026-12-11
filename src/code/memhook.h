@@ -578,6 +578,173 @@ inline float* ColorEdit(const char* label, float r = 1, float g = 1, float b = 1
     return &w->fval;
 }
 
+// Controls tied to your own variables, ImGui style:
+//
+//   bool god = false;          // the variable's value is the control's starting value
+//   int speed = 5;
+//   void SetUpMenu()           // x90 calls this once when the script loads
+//   {
+//       Checkbox("God mode", &god);
+//       SliderInt("Speed", &speed, 1, 10);
+//   }
+//   HOOK("game.exe+1234") { if (god) ctx.Skip(); }
+//
+// The menu and the variable stay the same both ways: ticking the box sets `god`, and setting `god` in
+// code ticks the box. After a rebuild the variable takes the user's last choice again. The variable has
+// to live as long as the script (a global or a static, not a local). Each returns the current value.
+namespace detail
+{
+struct Binding
+{
+    cpphookipc::GuiWidget* w;
+    void* var;
+    char kind; // 'b' bool, 'i' int, 'f' float
+    int32_t lastI;
+    float lastF;
+};
+inline Binding g_bind[cpphookipc::kMaxGui] = {};
+inline volatile long g_bindCount = 0;
+inline volatile long g_bindLock = 0;
+
+inline int32_t VarI(const Binding& b) { return b.kind == 'b' ? (*(volatile bool*)b.var ? 1 : 0) : *(volatile int32_t*)b.var; }
+inline void SetVarI(const Binding& b, int32_t v)
+{
+    if (b.kind == 'b') *(volatile bool*)b.var = v != 0;
+    else *(volatile int32_t*)b.var = v;
+}
+
+// first: the slot is new in this run of the game, so the variable's value goes in; otherwise the
+// variable takes the slot's value (the user's choice, kept across rebuilds).
+inline void Bind(cpphookipc::GuiWidget* w, void* var, char kind, bool first)
+{
+    while (InterlockedCompareExchange(&g_bindLock, 1, 0) != 0) YieldProcessor();
+    Binding* b = nullptr;
+    for (long i = 0; i < g_bindCount; i++)
+        if (g_bind[i].w == w) { b = &g_bind[i]; break; }
+    const bool fresh = !b;
+    if (!b && g_bindCount < (long)cpphookipc::kMaxGui) b = &g_bind[g_bindCount];
+    if (b)
+    {
+        const bool sameVar = !fresh && b->var == var;
+        b->w = w;
+        b->var = var;
+        b->kind = kind;
+        if (!sameVar)
+        {
+            if (kind == 'f')
+            {
+                if (first) w->fval = *(volatile float*)var;
+                else *(volatile float*)var = w->fval;
+                b->lastF = w->fval;
+            }
+            else
+            {
+                if (first) w->ival = VarI(*b);
+                else SetVarI(*b, w->ival);
+                b->lastI = w->ival;
+            }
+        }
+        if (fresh)
+        {
+            MemoryBarrier();
+            g_bindCount = g_bindCount + 1;
+        }
+    }
+    InterlockedExchange(&g_bindLock, 0);
+}
+} // namespace detail
+
+// Copies changes between the menu and the variables tied to it: whichever side changed since last time
+// wins. x90 runs this every few milliseconds; call it yourself to see a change at once.
+inline void SyncBindings()
+{
+    using namespace detail;
+    while (InterlockedCompareExchange(&g_bindLock, 1, 0) != 0) YieldProcessor();
+    for (long i = 0; i < g_bindCount; i++)
+    {
+        Binding& b = g_bind[i];
+        if (b.kind == 'f')
+        {
+            const float c = *(volatile float*)b.var, m = b.w->fval;
+            if (c != b.lastF) { b.w->fval = c; b.lastF = c; }
+            else if (m != b.lastF) { *(volatile float*)b.var = m; b.lastF = m; }
+        }
+        else
+        {
+            const int32_t c = VarI(b), m = b.w->ival;
+            if (c != b.lastI) { b.w->ival = c; b.lastI = c; }
+            else if (m != b.lastI) { SetVarI(b, m); b.lastI = m; }
+        }
+    }
+    InterlockedExchange(&g_bindLock, 0);
+}
+
+template <class T>
+    requires std::is_same_v<T, bool> || std::is_same_v<T, int>
+inline bool Checkbox(const char* label, T* v)
+{
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiCheckbox);
+    if (w && v) detail::Bind(w, (void*)v, std::is_same_v<T, bool> ? 'b' : 'i', GuiFirst(w));
+    return v && *v;
+}
+
+template <class T>
+    requires std::is_same_v<T, int>
+inline int SliderInt(const char* label, T* v, int mn, int mx)
+{
+    if (!v) return 0;
+    if (mn > mx) std::swap(mn, mx);
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiSliderInt);
+    if (!w) return *v;
+    w->imin = mn;
+    w->imax = mx;
+    detail::Bind(w, (void*)v, 'i', GuiFirst(w));
+    return *v;
+}
+
+template <class T>
+    requires std::is_same_v<T, float>
+inline float SliderFloat(const char* label, T* v, float mn, float mx)
+{
+    if (!v) return 0;
+    if (mn > mx) std::swap(mn, mx);
+    cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiSliderFloat);
+    if (!w) return *v;
+    w->fmin = mn;
+    w->fmax = mx;
+    detail::Bind(w, (void*)v, 'f', GuiFirst(w));
+    return *v;
+}
+
+template <class T>
+    requires std::is_same_v<T, int>
+inline int InputInt(const char* label, T* v)
+{
+    if (!v) return 0;
+    if (cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiInputInt)) detail::Bind(w, (void*)v, 'i', GuiFirst(w));
+    return *v;
+}
+
+template <class T>
+    requires std::is_same_v<T, float>
+inline float InputFloat(const char* label, T* v)
+{
+    if (!v) return 0;
+    if (cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiInputFloat)) detail::Bind(w, (void*)v, 'f', GuiFirst(w));
+    return *v;
+}
+
+// Combo("Weapon", &weapon, "Pistol\0Rifle\0Shotgun\0"): `weapon` is the chosen item's index.
+template <class T>
+    requires std::is_same_v<T, int>
+inline int Combo(const char* label, T* v, const char* items)
+{
+    if (!v) return 0;
+    Combo(label, items, *v); // the item list; the variable's value goes in the first time
+    if (cpphookipc::GuiWidget* w = GuiSlot(label, cpphookipc::kGuiCombo)) detail::Bind(w, (void*)v, 'i', false);
+    return *v;
+}
+
 // ------------------------------------------------------------------------------------- AOB scans
 // Aob("48 8B 05 ?? ?? ?? ?? 89", "game.exe") finds a byte pattern in the game's memory, from your code.
 // Same syntax as x90's AOB Scan: ?? (or ?) any byte, 4? / ?8 a nibble, | where the result points.
@@ -777,6 +944,7 @@ extern "C" void OnRun(const char* args);
 extern "C" int memhook_UserMain(int argc, char** argv);
 extern "C" void OnEnable();
 extern "C" void OnDisable();
+extern "C" void SetUpMenu(); // optional: put the in-game menu's controls here; runs once when the script loads
 extern "C" void memhook_DefaultOnRun(const char*);
 extern "C" int memhook_NoMain(int, char**);
 extern "C" void memhook_DefaultOnToggle();
@@ -796,6 +964,7 @@ extern "C" __declspec(noinline) int memhook_NoMain(int, char**)
 extern "C" void memhook_DefaultOnToggle() {}
 #pragma comment(linker, "/alternatename:OnEnable=memhook_DefaultOnToggle")
 #pragma comment(linker, "/alternatename:OnDisable=memhook_DefaultOnToggle")
+#pragma comment(linker, "/alternatename:SetUpMenu=memhook_DefaultOnToggle")
 #endif // MEMHOOK_NO_IMPL
 #ifndef MEMHOOK_CHANNEL
 #define MEMHOOK_CHANNEL 0 // x90 passes /DMEMHOOK_CHANNEL=<n> for cheat-table scripts
@@ -1902,6 +2071,8 @@ inline int SplitArgs(char* buf, char** argv, int max)
     return argc;
 }
 
+inline void CallSetUpMenu(void*) { SetUpMenu(); }
+
 inline void CallRun(void* p)
 {
     const char* args = (const char*)p;
@@ -2349,6 +2520,16 @@ inline DWORD WorkerBody()
             Print("[%s stopped: %s. The game keeps running.]\n", which, shield::Describe(trip, guard.code, why, sizeof(why)));
         }
     };
+    // The menu's controls (SetUpMenu), before anything runs, so variables tied to them have their values.
+    {
+        shield::Guard guard;
+        const long trip = shield::RunGuarded(&guard, CallSetUpMenu, nullptr, 0);
+        if (trip)
+        {
+            char why[200];
+            Print("[SetUpMenu stopped: %s. The game keeps running.]\n", shield::Describe(trip, guard.code, why, sizeof(why)));
+        }
+    }
     if (g_alone)
     {
         // Nobody to press Run or switch the script on: do both once, now.
@@ -2357,7 +2538,12 @@ inline DWORD WorkerBody()
         strcpy_s(blk->args, "@x90:enable");
         runArgs();
         if (HasMain() || HasOnRun()) { blk->args[0] = 0; runArgs(); }
-        return 0;
+        // Then keep the menu and the variables tied to it in step.
+        for (;;)
+        {
+            SyncBindings();
+            shield::Nap(shield::g_own[0], 5);
+        }
     }
 
     uint32_t seen = blk->runGen;
@@ -2370,6 +2556,7 @@ inline DWORD WorkerBody()
             runArgs();
             blk->runAck = g;
         }
+        SyncBindings();
         shield::Nap(shield::g_own[0], 5);
     }
     return 0;
