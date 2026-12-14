@@ -2315,11 +2315,33 @@ bool RenameBox(char* buf, size_t size, bool& focus, bool& cancel)
 }
 } // namespace
 
+bool MasterApp::Missing(const std::string& path)
+{
+    const double now = ImGui::GetTime();
+    if (now - m_missingAt > 1.0)
+    {
+        m_missing.clear();
+        m_missingAt = now;
+    }
+    auto it = m_missing.find(path);
+    if (it == m_missing.end()) it = m_missing.emplace(path, !Exists(path)).first;
+    return it->second;
+}
+
+bool MasterApp::RowHidden()
+{
+    const float h = m_rowH > 0 ? m_rowH : ImGui::GetFontSize();
+    if (ImGui::IsRectVisible(ImVec2(1, h))) return false;
+    ImGui::Dummy(ImVec2(1, h));
+    return true;
+}
+
 void MasterApp::DrawFileItem(ProjFile& f)
 {
+    if (m_renaming != f.path && RowHidden()) return;
     ImGui::PushID(f.path.c_str());
     const bool sel = m_selKind == SelKind::File && !_stricmp(m_selId.c_str(), f.path.c_str());
-    const bool missing = !Exists(f.path);
+    const bool missing = Missing(f.path);
     if (m_renaming == f.path)
     {
         ImGui::TreeNodeEx("##ren", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_Selected);
@@ -2352,6 +2374,7 @@ void MasterApp::DrawFileItem(ProjFile& f)
     FileIcon(f.path, icon, iconCol);
     ImGui::TreeNodeEx("##file", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth | (sel ? ImGuiTreeNodeFlags_Selected : 0),
                       "%s", "");
+    m_rowH = ImGui::GetItemRectSize().y;
     if (missing) TreeLabel(ICON_WARNING, kIcoRed, FileName(f.path), kIcoRed);
     else
     {
@@ -2453,6 +2476,7 @@ void MasterApp::DrawDiskNode(Node& n)
             ImGui::TreePop();
         }
     }
+    else if (RowHidden()) {}
     else
     {
         const bool in = FindItem(n.path) != nullptr;
@@ -2571,8 +2595,30 @@ void MasterApp::DrawSolutionExplorer()
                 {
                     for (const std::string& f : std::vector<std::string>(m_proj.filters))
                         if (FilterParent(f).empty()) DrawFilter(f);
-                    for (size_t i = 0; i < m_proj.files.size(); i++)
-                        if (m_proj.files[i].filter.empty()) DrawFileItem(m_proj.files[i]);
+                    // Files in no filter: a folder of their own when there are many (one level, as VS has none).
+                    size_t loose = 0;
+                    for (const ProjFile& f : m_proj.files) loose += f.filter.empty();
+                    bool looseOpen = true;
+                    if (loose > 5)
+                    {
+                        if (m_collapseAll) ImGui::SetNextItemOpen(false);
+                        looseOpen = ImGui::TreeNodeEx("##loose", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick,
+                                                      "%s", "");
+                        TreeLabel(ICON_FOLDER, kIcoGray, "No filter (" + std::to_string(loose) + ")", ImGui::GetColorU32(ImGuiCol_TextDisabled));
+                        ImGui::SetItemTooltip("Files in no filter. Drag one onto a filter to move it there.");
+                        if (ImGui::BeginDragDropTarget())
+                        {
+                            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("X90M_ITEM"))
+                                if (ProjFile* f = FindItem((const char*)pl->Data)) { f->filter.clear(); SaveProject(); }
+                            ImGui::EndDragDropTarget();
+                        }
+                    }
+                    if (looseOpen)
+                    {
+                        for (size_t i = 0; i < m_proj.files.size(); i++)
+                            if (m_proj.files[i].filter.empty()) DrawFileItem(m_proj.files[i]);
+                        if (loose > 5) ImGui::TreePop();
+                    }
                 }
                 ImGui::TreePop();
             }

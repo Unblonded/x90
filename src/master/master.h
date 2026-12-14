@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // A compiler error or warning from the last build (or the live check of an open file).
@@ -135,6 +136,11 @@ private:
     void DrawSolutionExplorer();
     void DrawFilter(const std::string& filter);
     void DrawFileItem(ProjFile& f);
+    bool RowHidden(); // a tree row scrolled out of view: its space is taken, nothing drawn
+    bool Missing(const std::string& path); // not on disk (checked once a second, not every frame)
+    std::unordered_map<std::string, bool> m_missing;
+    double m_missingAt = 0;
+    float m_rowH = 0;
     void DrawDiskNode(Node& n);
     void ItemMenu(SelKind kind, const std::string& id);
     void DrawProperties();
