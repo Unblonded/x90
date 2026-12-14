@@ -7,6 +7,7 @@
 #include "code/headerindex.h"
 #include "core/paths.h"
 #include "core/strutil.h"
+#include "master/vsimport.h"
 #include "scan/aobscan.h"
 #include "ui/icons.h"
 #include "ui/ui.h"
@@ -37,6 +38,122 @@ const char* const kWinEditor = ICON_CODE "  Editor###mEditor";
 const char* const kWinOutput = ICON_LOG "  Output###mOutput";
 const char* const kWinErrors = ICON_WARNING "  Error List###mProblems";
 const char* const kWinFind = ICON_SEARCH "  Find Results###mFind";
+
+// Icon colours, after Visual Studio's dark theme: C++ files blue, headers purple, filters gold, the
+// solution purple, the project blue; green to start or add, red to stop or remove.
+constexpr ImU32 kIcoSource = IM_COL32(94, 172, 240, 255);
+constexpr ImU32 kIcoHeader = IM_COL32(196, 134, 224, 255);
+constexpr ImU32 kIcoText = IM_COL32(168, 176, 190, 255);
+constexpr ImU32 kIcoResource = IM_COL32(232, 160, 86, 255);
+constexpr ImU32 kIcoFolder = IM_COL32(224, 186, 110, 255);
+constexpr ImU32 kIcoSolution = IM_COL32(178, 124, 230, 255);
+constexpr ImU32 kIcoProject = IM_COL32(92, 160, 232, 255);
+constexpr ImU32 kIcoGreen = IM_COL32(108, 202, 120, 255);
+constexpr ImU32 kIcoRed = IM_COL32(236, 96, 90, 255);
+constexpr ImU32 kIcoOrange = IM_COL32(234, 152, 72, 255);
+constexpr ImU32 kIcoTeal = IM_COL32(78, 201, 176, 255);
+constexpr ImU32 kIcoBlue = IM_COL32(110, 178, 255, 255);
+constexpr ImU32 kIcoGray = IM_COL32(158, 166, 180, 255);
+
+// The colour that goes with each icon in menus and on buttons.
+ImU32 IconColor(const char* icon)
+{
+    struct Pair { const char* icon; ImU32 col; };
+    static const Pair pairs[] = {
+        { ICON_ADD, kIcoGreen },        { ICON_OPEN, kIcoFolder },     { ICON_FOLDER, kIcoFolder },  { ICON_FOLDER_OPEN, kIcoFolder },
+        { ICON_SAVE, kIcoBlue },        { ICON_LAYERS, kIcoBlue },     { ICON_PLAY, kIcoGreen },     { ICON_CHECK, kIcoGreen },
+        { ICON_STOP, kIcoRed },         { ICON_DELETE, kIcoRed },      { ICON_REFRESH, kIcoOrange }, { ICON_NEEDLE, kIcoTeal },
+        { ICON_SETTINGS, kIcoGray },    { ICON_SEARCH, kIcoBlue },     { ICON_CODE, kIcoSource },    { ICON_PAGE, kIcoHeader },
+        { ICON_MONITOR, kIcoTeal },     { ICON_LOG, kIcoGray },        { ICON_EYE, kIcoSolution },   { ICON_EDIT, kIcoOrange },
+        { ICON_COPY, kIcoGray },        { ICON_PACKAGE, kIcoProject }, { ICON_LIST, kIcoSolution },  { ICON_WARNING, kIcoOrange },
+        { ICON_ERROR, kIcoRed },        { ICON_FLASH, kIcoOrange },    { ICON_SLIDERS, kIcoTeal },   { ICON_DOC, kIcoText },
+        { ICON_ARROW_UP, kIcoBlue },    { ICON_WIN_CLOSE, kIcoGray },
+    };
+    for (const Pair& pr : pairs)
+        if (!strcmp(pr.icon, icon)) return pr.col;
+    return kIcoGray;
+}
+
+// A file's icon and colour, by its extension.
+void FileIcon(const std::string& path, const char*& icon, ImU32& col)
+{
+    std::string e = path.substr(path.find_last_of('.') == std::string::npos ? path.size() : path.find_last_of('.'));
+    for (char& c : e) c = (char)tolower((unsigned char)c);
+    if (e == ".cpp" || e == ".c" || e == ".cc" || e == ".cxx") { icon = ICON_CODE; col = kIcoSource; }
+    else if (e == ".h" || e == ".hpp" || e == ".hh" || e == ".hxx" || e == ".inl") { icon = ICON_PAGE; col = kIcoHeader; }
+    else if (e == ".rc" || e == ".ico" || e == ".png" || e == ".bmp" || e == ".def" || e == ".res") { icon = ICON_PACKAGE; col = kIcoResource; }
+    else if (e == ".asm") { icon = ICON_CHIP; col = kIcoOrange; }
+    else { icon = ICON_DOC; col = kIcoText; }
+}
+
+const char* FileIconOf(const std::string& path)
+{
+    const char* icon;
+    ImU32 col;
+    FileIcon(path, icon, col);
+    return icon;
+}
+ImU32 FileColorOf(const std::string& path)
+{
+    const char* icon;
+    ImU32 col;
+    FileIcon(path, icon, col);
+    return col;
+}
+
+// Dims a colour for a disabled item.
+ImU32 Faded(ImU32 c) { return (c & 0x00FFFFFF) | ((ImU32)((c >> 24) * 0.35f) << 24); }
+
+// Spaces as wide as an icon and a gap: menu labels start after it, the icon is drawn in it.
+const char* IconPad()
+{
+    static float size = 0;
+    static std::string pad;
+    if (size != ImGui::GetFontSize())
+    {
+        size = ImGui::GetFontSize();
+        const float want = ImGui::CalcTextSize(ICON_CODE).x + ImGui::GetFontSize() * 0.55f;
+        pad.clear();
+        while (ImGui::CalcTextSize(pad.c_str()).x < want) pad += ' ';
+    }
+    return pad.c_str();
+}
+
+// A menu item with a coloured icon in front (icon may be null: the label still lines up with the others).
+bool IconItem(const char* icon, ImU32 col, const char* label, const char* shortcut = nullptr, bool selected = false, bool enabled = true)
+{
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const bool r = ImGui::MenuItem((std::string(IconPad()) + label).c_str(), shortcut, selected, enabled);
+    if (icon) dl->AddText(at, enabled ? col : Faded(col), icon);
+    return r;
+}
+bool IconItem(const char* icon, ImU32 col, const std::string& label, const char* shortcut = nullptr, bool selected = false, bool enabled = true)
+{
+    return IconItem(icon, col, label.c_str(), shortcut, selected, enabled);
+}
+// A submenu with a coloured icon in front.
+bool IconMenu(const char* icon, ImU32 col, const char* label, bool enabled = true)
+{
+    ImDrawList* dl = ImGui::GetWindowDrawList(); // the parent menu's (BeginMenu switches to the submenu)
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const bool open = ImGui::BeginMenu((std::string(IconPad()) + label).c_str(), enabled);
+    if (icon) dl->AddText(at, enabled ? col : Faded(col), icon);
+    return open;
+}
+
+// Draws a coloured icon and text where the tree node just drawn puts its label (its own label is empty).
+void TreeLabel(const char* icon, ImU32 iconCol, const std::string& text, ImU32 textCol = 0, ImFont* font = nullptr)
+{
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    const float fs = ImGui::GetFontSize();
+    float x = mn.x + ImGui::GetTreeNodeToLabelSpacing();
+    const float y = mn.y + (mx.y - mn.y - ImGui::GetTextLineHeight()) * 0.5f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddText(ImGui::GetFont(), fs, ImVec2(x, y), iconCol, icon);
+    x += ImGui::CalcTextSize(icon).x + fs * 0.4f;
+    dl->AddText(font ? font : ImGui::GetFont(), fs, ImVec2(x, y), textCol ? textCol : ImGui::GetColorU32(ImGuiCol_Text), text.c_str());
+}
 
 std::wstring W(const std::string& s) { return Utf8ToWide(s); }
 std::string U(const std::wstring& s) { return WideToUtf8(s.c_str()); }
@@ -385,6 +502,26 @@ bool MasterApp::OpenProject(const std::string& pathIn)
 {
     std::string path = pathIn;
     while (!path.empty() && (path.back() == '\\' || path.back() == '/')) path.pop_back();
+    // Visual Studio: a solution (its C++ project, or a choice of them) or a project.
+    if (Ext(path) == ".sln" || Ext(path) == ".slnx")
+    {
+        std::vector<vsimport::ProjectRef> refs;
+        std::string error;
+        if (!vsimport::ReadSln(path, refs, error))
+        {
+            Log(error);
+            m_showOutput = true;
+            m_selectTab = kWinOutput;
+            return false;
+        }
+        if (refs.size() == 1) return ImportVcxproj(refs[0].path, path);
+        m_slnChoices.clear();
+        for (const auto& r : refs) m_slnChoices.push_back({ r.name, r.path });
+        m_slnPath = path;
+        m_openPickSln = true;
+        return true;
+    }
+    if (Ext(path) == ".vcxproj") return ImportVcxproj(path, "");
     std::string dir, file;
     if (IsDir(path))
     {
@@ -420,6 +557,8 @@ bool MasterApp::OpenProject(const std::string& pathIn)
     m_proj.libDirs = kv["libDirs"];
     m_proj.libs = kv["libs"];
     m_proj.defines = kv["defines"];
+    m_proj.vcxproj = kv["vcxproj"];
+    m_proj.sln = kv["sln"];
     // The project's items, like a .vcxproj: filter=<name> and file=<filter>|<path relative to the folder>.
     bool listed = false;
     {
@@ -433,6 +572,7 @@ bool MasterApp::OpenProject(const std::string& pathIn)
             if (line.rfind("filter=", 0) == 0) { AddFilter(Trim(line.substr(7))); listed = true; }
             else if (line.rfind("file=", 0) == 0)
             {
+                listed = true; // even an empty "file=|": the list is the project's, not the folder's
                 const std::string v = line.substr(5);
                 const size_t bar = v.find('|');
                 std::string f = bar == std::string::npos ? std::string() : Trim(v.substr(0, bar));
@@ -521,6 +661,55 @@ bool MasterApp::CreateProject(const std::string& parent, const std::string& name
     return true;
 }
 
+bool MasterApp::ImportVcxproj(const std::string& vcxproj, const std::string& sln)
+{
+    vsimport::Project vp;
+    std::string error;
+    if (!vsimport::ReadVcxproj(vcxproj, sln, vp, error))
+    {
+        Log(error);
+        m_showOutput = true;
+        m_selectTab = kWinOutput;
+        return false;
+    }
+    const std::string dir = Parent(vcxproj);
+    const std::string file = dir + "\\" + Stem(vcxproj) + ".x90proj";
+    // What only x90 knows (the game, the menu key, ...) stays from the last import.
+    auto kv = Exists(file) ? ReadKeyValues(file) : std::map<std::string, std::string>{};
+    std::string t = "# x90 master project, made from " + FileName(vcxproj) + " (opening the .sln or .vcxproj again refreshes it)\n";
+    t += "name=" + (vp.targetName.empty() ? vp.name : vp.targetName) + "\n";
+    t += "target=" + kv["target"] + "\n";
+    t += std::string("smallDll=") + (vp.md ? "1" : "0") + "\n";
+    t += "warnings=" + (kv.count("warnings") ? kv["warnings"] : std::string("1")) + "\n";
+    if (kv.count("menuKey")) t += "menuKey=" + kv["menuKey"] + "\n";
+    t += "includeDirs=" + vp.includeDirs + "\n";
+    t += "libDirs=" + vp.libDirs + "\n";
+    t += "libs=" + vp.libs + "\n";
+    t += "defines=" + vp.defines + "\n";
+    t += "vcxproj=" + vcxproj + "\n";
+    if (!sln.empty()) t += "sln=" + sln + "\n";
+    for (const std::string& f : vp.filters) t += "filter=" + f + "\n";
+    for (const auto& it : vp.items)
+    {
+        const std::string rel = it.path.size() > dir.size() + 1 && !_strnicmp(it.path.c_str(), (dir + "\\").c_str(), dir.size() + 1)
+                                    ? it.path.substr(dir.size() + 1)
+                                    : it.path;
+        t += "file=" + it.filter + "|" + rel + "\n";
+    }
+    if (vp.items.empty()) t += "file=|\n"; // listed, though empty: don't fill it from the folder
+    if (!WriteTextFile(W(file), t))
+    {
+        Log("Couldn't write " + file + ".");
+        return false;
+    }
+    if (!OpenProject(file)) return false;
+    Log("Imported " + FileName(vcxproj) + (sln.empty() ? std::string() : " from " + FileName(sln)) + " (" + vp.config + "): " +
+        std::to_string(vp.items.size()) + " files, " + std::to_string(vp.filters.size()) + " filters.");
+    for (const std::string& n : vp.notes) Log("  note: " + n);
+    if (vp.notes.size()) { m_showOutput = true; m_selectTab = kWinOutput; }
+    return true;
+}
+
 void MasterApp::SaveProject()
 {
     if (m_proj.file.empty()) return;
@@ -534,6 +723,8 @@ void MasterApp::SaveProject()
     t += "libDirs=" + m_proj.libDirs + "\n";
     t += "libs=" + m_proj.libs + "\n";
     t += "defines=" + m_proj.defines + "\n";
+    if (!m_proj.vcxproj.empty()) t += "vcxproj=" + m_proj.vcxproj + "\n";
+    if (!m_proj.sln.empty()) t += "sln=" + m_proj.sln + "\n";
     for (const std::string& f : m_proj.filters) t += "filter=" + f + "\n";
     for (const ProjFile& f : m_proj.files) t += "file=" + f.filter + "|" + Rel(f.path) + "\n";
     WriteTextFile(W(m_proj.file), t);
@@ -1521,7 +1712,7 @@ void MasterApp::Shortcuts()
     if (ctrl && shift && key(ImGuiKey_O))
     {
         std::wstring p;
-        if (PickFile(m_hwnd, false, L"x90 master project (*.x90proj)\0*.x90proj\0", L"x90proj", p)) OpenProject(U(p));
+        if (PickFile(m_hwnd, false, L"Projects (*.x90proj;*.sln;*.slnx;*.vcxproj)\0*.x90proj;*.sln;*.slnx;*.vcxproj\0x90 master project (*.x90proj)\0*.x90proj\0Visual Studio (*.sln;*.slnx;*.vcxproj)\0*.sln;*.slnx;*.vcxproj\0", L"x90proj", p)) OpenProject(U(p));
     }
     if (!m_haveProject) return;
     Tab* t = m_active >= 0 && m_active < (int)m_tabs.size() ? m_tabs[m_active].get() : nullptr;
@@ -1593,94 +1784,111 @@ void MasterApp::DrawMenuBar()
     Tab* t = m_active >= 0 && m_active < (int)m_tabs.size() ? m_tabs[m_active].get() : nullptr;
     if (ImGui::BeginMenu("File"))
     {
-        if (ImGui::BeginMenu("New"))
+        if (IconMenu(ICON_ADD, kIcoGreen, "New"))
         {
-            if (ImGui::MenuItem(ICON_ADD "  Project...", "Ctrl+Shift+N")) m_openNewProject = true;
-            if (ImGui::MenuItem(ICON_CODE "  File...", "Ctrl+Shift+A", false, p)) { m_popupFilter.clear(); m_openAddNew = true; }
+            if (IconItem(ICON_ADD, IconColor(ICON_ADD), "Project...", "Ctrl+Shift+N")) m_openNewProject = true;
+            if (IconItem(ICON_CODE, IconColor(ICON_CODE), "File...", "Ctrl+Shift+A", false, p)) { m_popupFilter.clear(); m_openAddNew = true; }
             ImGui::EndMenu();
         }
-        if (ImGui::BeginMenu("Open"))
+        if (IconMenu(ICON_OPEN, kIcoFolder, "Open"))
         {
-            if (ImGui::MenuItem(ICON_OPEN "  Project...", "Ctrl+Shift+O"))
+            if (IconItem(ICON_OPEN, IconColor(ICON_OPEN), "Project...", "Ctrl+Shift+O"))
             {
                 std::wstring path;
-                if (PickFile(m_hwnd, false, L"x90 master project (*.x90proj)\0*.x90proj\0", L"x90proj", path)) OpenProject(U(path));
+                if (PickFile(m_hwnd, false, L"Projects (*.x90proj;*.sln;*.slnx;*.vcxproj)\0*.x90proj;*.sln;*.slnx;*.vcxproj\0x90 master project (*.x90proj)\0*.x90proj\0Visual Studio (*.sln;*.slnx;*.vcxproj)\0*.sln;*.slnx;*.vcxproj\0", L"x90proj", path)) OpenProject(U(path));
             }
-            if (ImGui::MenuItem(ICON_FOLDER "  Folder..."))
+            if (IconItem(ICON_FOLDER, IconColor(ICON_FOLDER), "Folder..."))
             {
                 std::string dir;
                 if (PickFolder(m_hwnd, dir)) OpenProject(dir);
             }
+            if (IconItem(ICON_LAYERS, kIcoSolution, "Visual Studio Solution..."))
+            {
+                std::wstring path;
+                if (PickFile(m_hwnd, false, L"Visual Studio solution or project (*.sln;*.slnx;*.vcxproj)\0*.sln;*.slnx;*.vcxproj\0", L"sln", path))
+                    OpenProject(U(path));
+            }
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("Close", "Ctrl+F4", false, t != nullptr))
+        if (IconItem(nullptr, 0, "Close", "Ctrl+F4", false, t != nullptr))
         {
             if (t->Dirty()) m_closing = m_active;
             else CloseTab(m_active);
         }
-        if (ImGui::MenuItem("Close Project", nullptr, false, p))
+        if (IconItem(nullptr, 0, "Close Project", nullptr, false, p))
         {
             if (AnyDirty()) Log("Save or close the edited files first.");
             else CloseProject();
         }
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_SAVE "  Save", "Ctrl+S", false, t != nullptr)) SaveTab(*t);
-        if (ImGui::MenuItem(ICON_SAVE "  Save All", "Ctrl+Shift+S", false, p)) SaveAll();
+        if (IconItem(ICON_SAVE, IconColor(ICON_SAVE), "Save", "Ctrl+S", false, t != nullptr)) SaveTab(*t);
+        if (IconItem(ICON_SAVE, IconColor(ICON_SAVE), "Save All", "Ctrl+Shift+S", false, p)) SaveAll();
         ImGui::Separator();
-        if (ImGui::BeginMenu("Recent Projects", !m_recent.empty()))
+        if (IconMenu(ICON_LAYERS, kIcoSolution, "Recent Projects", !m_recent.empty()))
         {
             for (const std::string& r : std::vector<std::string>(m_recent))
-                if (ImGui::MenuItem(r.c_str())) OpenProject(r);
+                if (IconItem(ICON_LAYERS, kIcoSolution, r.c_str())) OpenProject(r);
             ImGui::EndMenu();
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Exit", "Alt+F4")) RequestQuit();
+        if (IconItem(ICON_WIN_CLOSE, IconColor(ICON_WIN_CLOSE), "Exit", "Alt+F4")) RequestQuit();
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit"))
     {
-        if (ImGui::MenuItem(ICON_SEARCH "  Go To File...", "Ctrl+,", false, p)) m_openQuickOpen = true;
-        if (ImGui::MenuItem(ICON_SEARCH "  Find in Files...", "Ctrl+Shift+F", false, p)) { m_showFind = true; m_focusFind = true; m_selectTab = kWinFind; }
+        if (IconItem(ICON_SEARCH, IconColor(ICON_SEARCH), "Go To File...", "Ctrl+,", false, p)) m_openQuickOpen = true;
+        if (IconItem(ICON_SEARCH, IconColor(ICON_SEARCH), "Find in Files...", "Ctrl+Shift+F", false, p)) { m_showFind = true; m_focusFind = true; m_selectTab = kWinFind; }
         ImGui::Separator();
         ImGui::TextDisabled("In the editor: Ctrl+F find, Ctrl+H replace, Ctrl+G go to line");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View"))
     {
-        if (ImGui::MenuItem(kWinSolution, "Ctrl+Alt+L", m_showSolution)) { m_showSolution = true; ImGui::SetWindowFocus(kWinSolution); }
-        if (ImGui::MenuItem(kWinErrors, nullptr, m_showProblems)) { m_showProblems = true; m_selectTab = kWinErrors; }
-        if (ImGui::MenuItem(kWinOutput, "Ctrl+Alt+O", m_showOutput)) { m_showOutput = true; m_selectTab = kWinOutput; }
-        if (ImGui::MenuItem(kWinProps, "F4", m_showProps)) { m_showProps = true; m_selectTab = kWinProps; }
-        if (ImGui::MenuItem(kWinFind, nullptr, m_showFind)) { m_showFind = true; m_selectTab = kWinFind; }
+        if (IconItem(ICON_LIST, IconColor(ICON_LIST), "Solution Explorer", "Ctrl+Alt+L", m_showSolution)) { m_showSolution = true; ImGui::SetWindowFocus(kWinSolution); }
+        if (IconItem(ICON_WARNING, IconColor(ICON_WARNING), "Error List", nullptr, m_showProblems)) { m_showProblems = true; m_selectTab = kWinErrors; }
+        if (IconItem(ICON_LOG, IconColor(ICON_LOG), "Output", "Ctrl+Alt+O", m_showOutput)) { m_showOutput = true; m_selectTab = kWinOutput; }
+        if (IconItem(ICON_SETTINGS, IconColor(ICON_SETTINGS), "Properties", "F4", m_showProps)) { m_showProps = true; m_selectTab = kWinProps; }
+        if (IconItem(ICON_SEARCH, IconColor(ICON_SEARCH), "Find Results", nullptr, m_showFind)) { m_showFind = true; m_selectTab = kWinFind; }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Project", p))
     {
-        if (ImGui::MenuItem(ICON_ADD "  Add New Item...", "Ctrl+Shift+A")) { m_popupFilter.clear(); m_openAddNew = true; }
-        if (ImGui::MenuItem(ICON_ADD "  Add Existing Item...", "Shift+Alt+A")) AddExisting("");
-        if (ImGui::MenuItem(ICON_FOLDER "  New Filter...")) { m_popupFilter.clear(); m_openNewFilter = true; }
+        if (IconItem(ICON_ADD, IconColor(ICON_ADD), "Add New Item...", "Ctrl+Shift+A")) { m_popupFilter.clear(); m_openAddNew = true; }
+        if (IconItem(ICON_ADD, IconColor(ICON_ADD), "Add Existing Item...", "Shift+Alt+A")) AddExisting("");
+        if (IconItem(ICON_FOLDER, IconColor(ICON_FOLDER), "New Filter...")) { m_popupFilter.clear(); m_openNewFilter = true; }
+        if (!m_proj.vcxproj.empty())
+        {
+            ImGui::Separator();
+            if (IconItem(ICON_REFRESH, kIcoOrange, "Reload From " + FileName(m_proj.vcxproj)))
+            {
+                const std::string vcx = m_proj.vcxproj, sln = m_proj.sln;
+                SaveAll();
+                ImportVcxproj(vcx, sln);
+            }
+            ImGui::SetItemTooltip("Read the files, filters and settings from the Visual Studio project again.");
+        }
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_FOLDER_OPEN "  Open Folder in File Explorer"))
+        if (IconItem(ICON_FOLDER_OPEN, IconColor(ICON_FOLDER_OPEN), "Open Folder in File Explorer"))
             ShellExecuteW(nullptr, L"open", W(m_proj.dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        ImGui::MenuItem(ICON_EYE "  Show All Files", nullptr, &m_showAllFiles);
+        IconItem(ICON_EYE, IconColor(ICON_EYE), "Show All Files", nullptr, &m_showAllFiles);
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_SETTINGS "  Properties", "Alt+F7")) m_openPages = true;
+        if (IconItem(ICON_SETTINGS, IconColor(ICON_SETTINGS), "Properties", "Alt+F7")) m_openPages = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Build", p))
     {
-        if (ImGui::MenuItem(ICON_CHECK "  Build Solution", "Ctrl+Shift+B", false, !m_building)) StartBuild(false);
-        if (ImGui::MenuItem(ICON_REFRESH "  Rebuild Solution", nullptr, false, !m_building)) { Clean(); StartBuild(false); }
-        if (ImGui::MenuItem(ICON_DELETE "  Clean Solution", nullptr, false, !m_building)) Clean();
+        if (IconItem(ICON_CHECK, IconColor(ICON_CHECK), "Build Solution", "Ctrl+Shift+B", false, !m_building)) StartBuild(false);
+        if (IconItem(ICON_REFRESH, IconColor(ICON_REFRESH), "Rebuild Solution", nullptr, false, !m_building)) { Clean(); StartBuild(false); }
+        if (IconItem(ICON_DELETE, IconColor(ICON_DELETE), "Clean Solution", nullptr, false, !m_building)) Clean();
         ImGui::Separator();
-        if (ImGui::MenuItem(("Build " + m_proj.name).c_str(), "F7", false, !m_building)) StartBuild(false);
+        if (IconItem(ICON_CHECK, kIcoGreen, "Build " + m_proj.name, "F7", false, !m_building)) StartBuild(false);
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_FOLDER_OPEN "  Show the DLL in File Explorer", nullptr, false, Exists(OutDll())))
+        if (IconItem(ICON_FOLDER_OPEN, IconColor(ICON_FOLDER_OPEN), "Show the DLL in File Explorer", nullptr, false, Exists(OutDll())))
         {
             const std::wstring arg = L"/select,\"" + W(OutDll()) + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
         }
-        if (ImGui::MenuItem(ICON_DELETE "  Forget HOOK Addresses", nullptr, false, !m_recipes.empty()))
+        if (IconItem(ICON_DELETE, IconColor(ICON_DELETE), "Forget HOOK Addresses", nullptr, false, !m_recipes.empty()))
         {
             m_recipes.clear();
             SaveRecipes();
@@ -1693,26 +1901,26 @@ void MasterApp::DrawMenuBar()
     if (ImGui::BeginMenu("Debug", p))
     {
         const std::string game = m_proj.target.empty() ? std::string("the game") : m_proj.target;
-        if (ImGui::MenuItem((ICON_PLAY "  Start (build and load into " + game + ")").c_str(), "F5", false, !m_building)) StartBuild(true);
-        if (ImGui::MenuItem(ICON_NEEDLE "  Load Without Building", "Ctrl+F5", false, pid && Exists(OutDll()))) Inject();
-        if (ImGui::MenuItem(ICON_STOP "  Unload", "Shift+F5", false, pid && loaded)) Unload();
+        if (IconItem(ICON_PLAY, kIcoGreen, "Start (build and load into " + game + ")", "F5", false, !m_building)) StartBuild(true);
+        if (IconItem(ICON_NEEDLE, IconColor(ICON_NEEDLE), "Load Without Building", "Ctrl+F5", false, pid && Exists(OutDll()))) Inject();
+        if (IconItem(ICON_STOP, IconColor(ICON_STOP), "Unload", "Shift+F5", false, pid && loaded)) Unload();
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_MONITOR "  Choose Game...")) m_openPickGame = true;
-        if (ImGui::MenuItem(ICON_LOG "  Game Output")) { m_showOutput = true; m_outputTab = 1; m_selectTab = kWinOutput; }
+        if (IconItem(ICON_MONITOR, IconColor(ICON_MONITOR), "Choose Game...")) m_openPickGame = true;
+        if (IconItem(ICON_LOG, IconColor(ICON_LOG), "Game Output")) { m_showOutput = true; m_outputTab = 1; m_selectTab = kWinOutput; }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Tools"))
     {
-        if (ImGui::MenuItem(ICON_CODE "  Open x90")) ShellExecuteW(nullptr, L"open", SelfExe().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (IconItem(ICON_CODE, IconColor(ICON_CODE), "Open x90")) ShellExecuteW(nullptr, L"open", SelfExe().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         ImGui::SetItemTooltip("x90 itself: find addresses for your HOOKs, read its Scripting Guide.");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Window"))
     {
-        if (ImGui::MenuItem("Close All Documents", nullptr, false, !m_tabs.empty()))
+        if (IconItem(ICON_WIN_CLOSE, IconColor(ICON_WIN_CLOSE), "Close All Documents", nullptr, false, !m_tabs.empty()))
             for (size_t k = m_tabs.size(); k-- > 0;)
                 if (!m_tabs[k]->Dirty()) CloseTab(k);
-        if (ImGui::MenuItem("Reset Window Layout"))
+        if (IconItem(ICON_REFRESH, IconColor(ICON_REFRESH), "Reset Window Layout"))
         {
             m_layoutInit = false;
             m_forceLayout = true;
@@ -1723,7 +1931,7 @@ void MasterApp::DrawMenuBar()
         {
             ImGui::Separator();
             for (size_t k = 0; k < m_tabs.size() && k < 20; k++)
-                if (ImGui::MenuItem(FileName(m_tabs[k]->path).c_str(), nullptr, (int)k == m_active)) { m_active = (int)k; m_tabs[k]->select = true; }
+                if (IconItem(FileIconOf(m_tabs[k]->path), FileColorOf(m_tabs[k]->path), FileName(m_tabs[k]->path).c_str(), nullptr, (int)k == m_active)) { m_active = (int)k; m_tabs[k]->select = true; }
         }
         ImGui::EndMenu();
     }
@@ -1775,7 +1983,7 @@ void MasterApp::DrawMenuBar()
     const ImVec2 p0(menusX1 + Px(16), barMin.y + (barMax.y - barMin.y - ph) * 0.5f);
     if (p0.x + pw < capX - Px(10))
     {
-        bar->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), IM_COL32(255, 255, 255, 18), Px(4));
+        bar->AddRectFilled(p0, ImVec2(p0.x + pw, p0.y + ph), p ? IM_COL32(150, 90, 210, 90) : IM_COL32(255, 255, 255, 18), Px(4));
         bar->AddText(ImVec2(p0.x + Px(12), p0.y + Px(4)), ImGui::GetColorU32(ImGuiCol_Text, 0.85f), title.c_str());
     }
     ImGui::EndMainMenuBar();
@@ -1807,7 +2015,9 @@ void MasterApp::DrawToolbar()
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         auto tool = [&](const char* icon, const char* tip, bool enabled) {
             ImGui::BeginDisabled(!enabled);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IconColor(icon)));
             const bool r = ImGui::Button(icon);
+            ImGui::PopStyleColor();
             ImGui::EndDisabled();
             ImGui::SetItemTooltip("%s", tip);
             return r && enabled;
@@ -1825,7 +2035,7 @@ void MasterApp::DrawToolbar()
         if (tool(ICON_OPEN, "Open Project (Ctrl+Shift+O)", true))
         {
             std::wstring path;
-            if (PickFile(m_hwnd, false, L"x90 master project (*.x90proj)\0*.x90proj\0", L"x90proj", path)) OpenProject(U(path));
+            if (PickFile(m_hwnd, false, L"Projects (*.x90proj;*.sln;*.slnx;*.vcxproj)\0*.x90proj;*.sln;*.slnx;*.vcxproj\0x90 master project (*.x90proj)\0*.x90proj\0Visual Studio (*.sln;*.slnx;*.vcxproj)\0*.sln;*.slnx;*.vcxproj\0", L"x90proj", path)) OpenProject(U(path));
         }
         ImGui::SameLine(0, Px(2));
         if (tool(ICON_SAVE, "Save (Ctrl+S)", t && t->Dirty())) SaveTab(*t);
@@ -1846,9 +2056,12 @@ void MasterApp::DrawToolbar()
         ImGui::PopStyleColor();
         const std::string game = !p ? std::string("Start") : m_proj.target.empty() ? std::string("Choose game...") : m_proj.target;
         ImGui::BeginDisabled(!p || m_building);
-        ImGui::PushStyleColor(ImGuiCol_Text, p && !m_building ? kColOk : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::PushStyleColor(ImGuiCol_Text, p && !m_building ? ImVec4(0.55f, 0.92f, 0.58f, 1) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.28f, 0.22f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.65f, 0.33f, 0.38f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.24f, 0.65f, 0.33f, 0.55f));
         const bool start = ImGui::Button((std::string(ICON_PLAY "  ") + game).c_str());
-        ImGui::PopStyleColor();
+        ImGui::PopStyleColor(4);
         ImGui::EndDisabled();
         if (p) ImGui::SetItemTooltip("%s", m_proj.target.empty() ? "Pick the game to load the DLL into." :
                                               pid ? "Build, then load the DLL into the game (F5)." : "Build, then load it once the game runs (F5): start the game first.");
@@ -1861,9 +2074,7 @@ void MasterApp::DrawToolbar()
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         if (tool(ICON_NEEDLE, "Load Without Building (Ctrl+F5)", p && pid && Exists(OutDll()))) Inject();
         ImGui::SameLine(0, Px(2));
-        ImGui::PushStyleColor(ImGuiCol_Text, p && pid && loaded ? kColErr : ImGui::GetStyleColorVec4(ImGuiCol_Text));
         if (tool(ICON_STOP, "Unload (Shift+F5)", p && pid && loaded)) Unload();
-        ImGui::PopStyleColor();
         ImGui::SameLine(0, Px(2));
         if (tool(ICON_REFRESH, "Restart: unload, rebuild, load again", p && pid && loaded && !m_building)) StartBuild(true);
         sep();
@@ -1887,12 +2098,18 @@ void MasterApp::DrawStatusBar()
         pid = m_targetPid;
         loaded = m_loadedHere.size();
     }
-    // Like Visual Studio's: its own colour while the DLL is running in the game (VS: debugging).
+    // Coloured like Visual Studio's: blue, orange while the DLL runs in the game (VS: debugging), red after
+    // a failed build, purple while building.
     const bool live = m_haveProject && pid && loaded;
-    if (live) ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.16f, 0.30f, 0.22f, 1.f));
+    const ImVec4 barCol = live                             ? ImVec4(0.72f, 0.33f, 0.06f, 1.f)
+                          : m_building                     ? ImVec4(0.40f, 0.22f, 0.62f, 1.f)
+                          : m_buildState == "Build failed" ? ImVec4(0.62f, 0.16f, 0.16f, 1.f)
+                                                           : ImVec4(0.00f, 0.40f, 0.70f, 1.f);
+    ImGui::PushStyleColor(ImGuiCol_MenuBarBg, barCol);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, barCol);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
     const bool open = ImGui::BeginViewportSideBar("##statusbar", ImGui::GetMainViewport(), ImGuiDir_Down, ImGui::GetFrameHeight(), flags);
-    if (live) ImGui::PopStyleColor();
+    ImGui::PopStyleColor(2);
     if (!open) { ImGui::End(); return; }
     if (ImGui::BeginMenuBar())
     {
@@ -1964,7 +2181,7 @@ void MasterApp::DrawStartPage()
         if (ImGui::Selectable("##r", false, 0, ImVec2(0, rowH))) OpenProject(r);
         ImGui::SetItemTooltip("%s", r.c_str());
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddText(ImVec2(c.x + Px(8), c.y + Px(6) + ImGui::GetTextLineHeight() * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), ICON_PACKAGE);
+        dl->AddText(ImVec2(c.x + Px(8), c.y + Px(6) + ImGui::GetTextLineHeight() * 0.5f), kIcoSolution, ICON_LAYERS);
         dl->AddText(ImVec2(c.x + Px(34), c.y + Px(5)), ImGui::GetColorU32(ImGuiCol_Text), Stem(r).c_str());
         dl->AddText(ImVec2(c.x + Px(34), c.y + Px(7) + ImGui::GetTextLineHeight()), ImGui::GetColorU32(ImGuiCol_TextDisabled), Parent(r).c_str());
         ImGui::PopID();
@@ -1981,12 +2198,14 @@ void MasterApp::DrawStartPage()
         const bool hit = ImGui::InvisibleButton(id, ImVec2(colR, hh));
         const bool hov = ImGui::IsItemHovered();
         ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 col = IconColor(icon);
         dl->AddRectFilled(c, ImVec2(c.x + colR, c.y + hh), IM_COL32(255, 255, 255, hov ? 26 : 12), Px(6));
-        dl->AddRect(c, ImVec2(c.x + colR, c.y + hh), IM_COL32(255, 255, 255, hov ? 60 : 24), Px(6));
+        dl->AddRect(c, ImVec2(c.x + colR, c.y + hh), hov ? (col & 0x00FFFFFF) | 0xA0000000 : IM_COL32(255, 255, 255, 24), Px(6));
+        dl->AddRectFilled(c, ImVec2(c.x + Px(4), c.y + hh), col, Px(6), ImDrawFlags_RoundCornersLeft); // a stripe in its colour
         ImFont* big = Glass::GetFonts().iconLarge;
         if (big)
-            dl->AddText(big, Glass::FontPx(big) * 0.55f, ImVec2(c.x + Px(14), c.y + hh * 0.5f - Glass::FontPx(big) * 0.3f), ImGui::GetColorU32(ImGuiCol_Text), icon);
-        else dl->AddText(ImVec2(c.x + Px(14), c.y + Px(12)), ImGui::GetColorU32(ImGuiCol_Text), icon);
+            dl->AddText(big, Glass::FontPx(big) * 0.55f, ImVec2(c.x + Px(14), c.y + hh * 0.5f - Glass::FontPx(big) * 0.3f), col, icon);
+        else dl->AddText(ImVec2(c.x + Px(14), c.y + Px(12)), col, icon);
         dl->AddText(ImVec2(c.x + Px(58), c.y + Px(10)), ImGui::GetColorU32(ImGuiCol_Text), head);
         dl->AddText(nullptr, 0, ImVec2(c.x + Px(58), c.y + Px(14) + ImGui::GetTextLineHeight()), ImGui::GetColorU32(ImGuiCol_TextDisabled), desc,
                     nullptr, colR - Px(70));
@@ -1997,7 +2216,7 @@ void MasterApp::DrawStartPage()
     if (card("##c2", ICON_OPEN, "Open a project", "Open an x90 master project (.x90proj)"))
     {
         std::wstring path;
-        if (PickFile(m_hwnd, false, L"x90 master project (*.x90proj)\0*.x90proj\0", L"x90proj", path)) OpenProject(U(path));
+        if (PickFile(m_hwnd, false, L"Projects (*.x90proj;*.sln;*.slnx;*.vcxproj)\0*.x90proj;*.sln;*.slnx;*.vcxproj\0x90 master project (*.x90proj)\0*.x90proj\0Visual Studio (*.sln;*.slnx;*.vcxproj)\0*.sln;*.slnx;*.vcxproj\0", L"x90proj", path)) OpenProject(U(path));
     }
     if (card("##c3", ICON_FOLDER_OPEN, "Open a local folder", "A folder of .cpp and .h files becomes a project"))
     {
@@ -2016,70 +2235,70 @@ void MasterApp::ItemMenu(SelKind kind, const std::string& id)
 {
     if (kind == SelKind::Solution || kind == SelKind::Project)
     {
-        if (ImGui::MenuItem(ICON_CHECK "  Build", "Ctrl+Shift+B", false, !m_building)) StartBuild(false);
-        if (ImGui::MenuItem(ICON_REFRESH "  Rebuild", nullptr, false, !m_building)) { Clean(); StartBuild(false); }
-        if (ImGui::MenuItem(ICON_DELETE "  Clean", nullptr, false, !m_building)) Clean();
+        if (IconItem(ICON_CHECK, IconColor(ICON_CHECK), "Build", "Ctrl+Shift+B", false, !m_building)) StartBuild(false);
+        if (IconItem(ICON_REFRESH, IconColor(ICON_REFRESH), "Rebuild", nullptr, false, !m_building)) { Clean(); StartBuild(false); }
+        if (IconItem(ICON_DELETE, IconColor(ICON_DELETE), "Clean", nullptr, false, !m_building)) Clean();
         ImGui::Separator();
-        if (ImGui::BeginMenu("Add"))
+        if (IconMenu(ICON_ADD, kIcoGreen, "Add"))
         {
-            if (ImGui::MenuItem("New Item...", "Ctrl+Shift+A")) { m_popupFilter.clear(); m_openAddNew = true; }
-            if (ImGui::MenuItem("Existing Item...", "Shift+Alt+A")) AddExisting("");
-            if (ImGui::MenuItem("New Filter")) { m_popupFilter.clear(); m_openNewFilter = true; }
+            if (IconItem(ICON_CODE, IconColor(ICON_CODE), "New Item...", "Ctrl+Shift+A")) { m_popupFilter.clear(); m_openAddNew = true; }
+            if (IconItem(ICON_OPEN, IconColor(ICON_OPEN), "Existing Item...", "Shift+Alt+A")) AddExisting("");
+            if (IconItem(ICON_FOLDER, IconColor(ICON_FOLDER), "New Filter")) { m_popupFilter.clear(); m_openNewFilter = true; }
             ImGui::EndMenu();
         }
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_PLAY "  Start (F5)", nullptr, false, !m_building)) StartBuild(true);
-        if (ImGui::MenuItem(ICON_MONITOR "  Choose Game...")) m_openPickGame = true;
+        if (IconItem(ICON_PLAY, IconColor(ICON_PLAY), "Start (F5)", nullptr, false, !m_building)) StartBuild(true);
+        if (IconItem(ICON_MONITOR, IconColor(ICON_MONITOR), "Choose Game...")) m_openPickGame = true;
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_FOLDER_OPEN "  Open Folder in File Explorer"))
+        if (IconItem(ICON_FOLDER_OPEN, IconColor(ICON_FOLDER_OPEN), "Open Folder in File Explorer"))
             ShellExecuteW(nullptr, L"open", W(m_proj.dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        if (ImGui::MenuItem(ICON_SETTINGS "  Properties", "Alt+F7")) m_openPages = true;
+        if (IconItem(ICON_SETTINGS, IconColor(ICON_SETTINGS), "Properties", "Alt+F7")) m_openPages = true;
     }
     else if (kind == SelKind::Filter)
     {
-        if (ImGui::BeginMenu("Add"))
+        if (IconMenu(ICON_ADD, kIcoGreen, "Add"))
         {
-            if (ImGui::MenuItem("New Item...")) { m_popupFilter = id; m_openAddNew = true; }
-            if (ImGui::MenuItem("Existing Item...")) { m_popupFilter = id; AddExisting(id); m_popupFilter.clear(); }
-            if (ImGui::MenuItem("New Filter")) { m_popupFilter = id; m_openNewFilter = true; }
+            if (IconItem(ICON_CODE, IconColor(ICON_CODE), "New Item...")) { m_popupFilter = id; m_openAddNew = true; }
+            if (IconItem(ICON_OPEN, IconColor(ICON_OPEN), "Existing Item...")) { m_popupFilter = id; AddExisting(id); m_popupFilter.clear(); }
+            if (IconItem(ICON_FOLDER, IconColor(ICON_FOLDER), "New Filter")) { m_popupFilter = id; m_openNewFilter = true; }
             ImGui::EndMenu();
         }
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_EDIT "  Rename", "F2")) { m_renaming = "filter:" + id; strncpy_s(m_renameBuf, FilterLeaf(id).c_str(), _TRUNCATE); m_renameFocus = true; }
-        if (ImGui::MenuItem(ICON_DELETE "  Remove", "Del")) { m_popupPath = "filter:" + id; m_openRemove = true; }
+        if (IconItem(ICON_EDIT, IconColor(ICON_EDIT), "Rename", "F2")) { m_renaming = "filter:" + id; strncpy_s(m_renameBuf, FilterLeaf(id).c_str(), _TRUNCATE); m_renameFocus = true; }
+        if (IconItem(ICON_DELETE, IconColor(ICON_DELETE), "Remove", "Del")) { m_popupPath = "filter:" + id; m_openRemove = true; }
     }
     else if (kind == SelKind::File || kind == SelKind::DiskFile)
     {
-        if (ImGui::MenuItem(ICON_OPEN "  Open")) OpenFile(id);
-        if (ImGui::MenuItem("Open With Default App")) ShellExecuteW(nullptr, L"open", W(id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (IconItem(ICON_OPEN, IconColor(ICON_OPEN), "Open")) OpenFile(id);
+        if (IconItem(ICON_OPEN, IconColor(ICON_OPEN), "Open With Default App")) ShellExecuteW(nullptr, L"open", W(id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         ImGui::Separator();
         if (kind == SelKind::DiskFile)
         {
-            if (ImGui::MenuItem(ICON_ADD "  Include In Project")) AddItem(id, DefaultFilter(id));
+            if (IconItem(ICON_ADD, IconColor(ICON_ADD), "Include In Project")) AddItem(id, DefaultFilter(id));
         }
         else
         {
-            if (ImGui::MenuItem("Exclude From Project")) { m_proj.files.erase(std::remove_if(m_proj.files.begin(), m_proj.files.end(), [&](const ProjFile& f) { return !_stricmp(f.path.c_str(), id.c_str()); }), m_proj.files.end()); SaveProject(); }
-            if (ImGui::BeginMenu("Move To Filter"))
+            if (IconItem(ICON_DELETE, IconColor(ICON_DELETE), "Exclude From Project")) { m_proj.files.erase(std::remove_if(m_proj.files.begin(), m_proj.files.end(), [&](const ProjFile& f) { return !_stricmp(f.path.c_str(), id.c_str()); }), m_proj.files.end()); SaveProject(); }
+            if (IconMenu(ICON_FOLDER, kIcoFolder, "Move To Filter"))
             {
-                if (ImGui::MenuItem(("(" + m_proj.name + ")").c_str()))
+                if (IconItem(ICON_PACKAGE, kIcoProject, ("(" + m_proj.name + ")").c_str()))
                     if (ProjFile* f = FindItem(id)) { f->filter.clear(); SaveProject(); }
                 for (const std::string& fl : m_proj.filters)
-                    if (ImGui::MenuItem(fl.c_str()))
+                    if (IconItem(ICON_FOLDER, kIcoFolder, fl.c_str()))
                         if (ProjFile* f = FindItem(id)) { f->filter = fl; SaveProject(); }
                 ImGui::EndMenu();
             }
         }
-        if (ImGui::MenuItem(ICON_EDIT "  Rename", "F2")) { m_renaming = id; strncpy_s(m_renameBuf, FileName(id).c_str(), _TRUNCATE); m_renameFocus = true; }
-        if (ImGui::MenuItem(ICON_DELETE "  Remove", "Del")) { m_popupPath = id; m_openRemove = true; }
+        if (IconItem(ICON_EDIT, IconColor(ICON_EDIT), "Rename", "F2")) { m_renaming = id; strncpy_s(m_renameBuf, FileName(id).c_str(), _TRUNCATE); m_renameFocus = true; }
+        if (IconItem(ICON_DELETE, IconColor(ICON_DELETE), "Remove", "Del")) { m_popupPath = id; m_openRemove = true; }
         ImGui::Separator();
-        if (ImGui::MenuItem(ICON_COPY "  Copy Full Path")) ImGui::SetClipboardText(id.c_str());
-        if (ImGui::MenuItem(ICON_FOLDER_OPEN "  Open Containing Folder"))
+        if (IconItem(ICON_COPY, IconColor(ICON_COPY), "Copy Full Path")) ImGui::SetClipboardText(id.c_str());
+        if (IconItem(ICON_FOLDER_OPEN, IconColor(ICON_FOLDER_OPEN), "Open Containing Folder"))
         {
             const std::wstring arg = L"/select,\"" + W(id) + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
         }
-        if (ImGui::MenuItem(ICON_SETTINGS "  Properties", "F4")) { m_showProps = true; m_selectTab = kWinProps; }
+        if (IconItem(ICON_SETTINGS, IconColor(ICON_SETTINGS), "Properties", "F4")) { m_showProps = true; m_selectTab = kWinProps; }
     }
 }
 
@@ -2128,11 +2347,20 @@ void MasterApp::DrawFileItem(ProjFile& f)
         ImGui::PopID();
         return;
     }
-    const char* icon = IsSource(f.path) ? ICON_CODE : IsCode(f.path) ? ICON_PAGE : ICON_DOC;
-    if (missing) ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
-    ImGui::TreeNodeEx((std::string(missing ? ICON_WARNING : icon) + "  " + FileName(f.path)).c_str(),
-                      ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth | (sel ? ImGuiTreeNodeFlags_Selected : 0));
-    if (missing) ImGui::PopStyleColor();
+    const char* icon;
+    ImU32 iconCol;
+    FileIcon(f.path, icon, iconCol);
+    ImGui::TreeNodeEx("##file", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth | (sel ? ImGuiTreeNodeFlags_Selected : 0),
+                      "%s", "");
+    if (missing) TreeLabel(ICON_WARNING, kIcoRed, FileName(f.path), kIcoRed);
+    else
+    {
+        // Open in the editor with unsaved changes: a dot after the name, as on its tab.
+        bool dirty = false;
+        for (const auto& t : m_tabs)
+            if (!_stricmp(t->path.c_str(), f.path.c_str())) dirty = t->Dirty();
+        TreeLabel(icon, iconCol, FileName(f.path) + (dirty ? " *" : ""));
+    }
     if (missing) ImGui::SetItemTooltip("%s isn't on disk any more.", f.path.c_str());
     else ImGui::SetItemTooltip("%s", Rel(f.path).c_str());
     if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) Select(SelKind::File, f.path);
@@ -2185,7 +2413,8 @@ void MasterApp::DrawFilter(const std::string& filter)
         const bool isOpen = ImGui::TreeNodeUpdateNextOpen(ImGui::GetID("##f"), 0);
         open = ImGui::TreeNodeEx("##f", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick |
                                             (sel ? ImGuiTreeNodeFlags_Selected : 0),
-                                 "%s  %s", isOpen ? ICON_FOLDER_OPEN : ICON_FOLDER, FilterLeaf(filter).c_str());
+                                 "%s", "");
+        TreeLabel(isOpen ? ICON_FOLDER_OPEN : ICON_FOLDER, kIcoFolder, FilterLeaf(filter));
         if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) Select(SelKind::Filter, filter);
         if (ImGui::BeginDragDropTarget())
         {
@@ -2216,8 +2445,9 @@ void MasterApp::DrawDiskNode(Node& n)
     if (n.dir)
     {
         const bool isOpen = ImGui::TreeNodeUpdateNextOpen(ImGui::GetID("##d"), 0);
-        if (ImGui::TreeNodeEx("##d", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick, "%s  %s",
-                              isOpen ? ICON_FOLDER_OPEN : ICON_FOLDER, n.name.c_str()))
+        const bool dirOpen = ImGui::TreeNodeEx("##d", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick, "%s", "");
+        TreeLabel(isOpen ? ICON_FOLDER_OPEN : ICON_FOLDER, kIcoFolder, n.name);
+        if (dirOpen)
         {
             for (Node& k : n.kids) DrawDiskNode(k);
             ImGui::TreePop();
@@ -2228,11 +2458,13 @@ void MasterApp::DrawDiskNode(Node& n)
         const bool in = FindItem(n.path) != nullptr;
         const bool sel = (m_selKind == SelKind::File || m_selKind == SelKind::DiskFile) && !_stricmp(m_selId.c_str(), n.path.c_str());
         // Files outside the project: dimmed, as Visual Studio shows them.
-        if (!in) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        const char* icon = IsSource(n.path) ? ICON_CODE : IsCode(n.path) ? ICON_PAGE : ICON_DOC;
-        ImGui::TreeNodeEx((std::string(icon) + "  " + n.name).c_str(),
-                          ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth | (sel ? ImGuiTreeNodeFlags_Selected : 0));
-        if (!in) ImGui::PopStyleColor();
+        const char* icon;
+        ImU32 iconCol;
+        FileIcon(n.path, icon, iconCol);
+        ImGui::TreeNodeEx("##file", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth | (sel ? ImGuiTreeNodeFlags_Selected : 0),
+                          "%s", "");
+        if (in) TreeLabel(icon, iconCol, n.name);
+        else TreeLabel(icon, Faded(iconCol), n.name, ImGui::GetColorU32(ImGuiCol_TextDisabled));
         if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) Select(in ? SelKind::File : SelKind::DiskFile, n.path);
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0) && IsText(n.path)) OpenFile(n.path);
         if (ImGui::BeginPopupContextItem("##ctx"))
@@ -2244,6 +2476,17 @@ void MasterApp::DrawDiskNode(Node& n)
     ImGui::PopID();
 }
 
+namespace
+{
+bool ColorSmallButton(const char* icon)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IconColor(icon)));
+    const bool r = ImGui::SmallButton(icon);
+    ImGui::PopStyleColor();
+    return r;
+}
+} // namespace
+
 void MasterApp::DrawSolutionExplorer()
 {
     if (!Glass::BeginPanel(kWinSolution, &m_showSolution, ImVec2(Px(300), Px(500)))) return;
@@ -2251,18 +2494,18 @@ void MasterApp::DrawSolutionExplorer()
     // Its toolbar: collapse all, show all files, refresh, properties.
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::BeginDisabled(!m_haveProject);
-    if (ImGui::SmallButton(ICON_ARROW_UP)) m_collapseAll = true;
+    if (ColorSmallButton(ICON_ARROW_UP)) m_collapseAll = true;
     ImGui::SetItemTooltip("Collapse All");
     ImGui::SameLine(0, Px(2));
     if (m_showAllFiles) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-    if (ImGui::SmallButton(ICON_EYE)) { m_showAllFiles = !m_showAllFiles; ScanTree(); }
+    if (ColorSmallButton(ICON_EYE)) { m_showAllFiles = !m_showAllFiles; ScanTree(); }
     if (m_showAllFiles) ImGui::PopStyleColor();
     ImGui::SetItemTooltip("Show All Files: the folder as it is on disk, files outside the project dimmed");
     ImGui::SameLine(0, Px(2));
-    if (ImGui::SmallButton(ICON_REFRESH)) { ScanTree(); }
+    if (ColorSmallButton(ICON_REFRESH)) { ScanTree(); }
     ImGui::SetItemTooltip("Refresh");
     ImGui::SameLine(0, Px(2));
-    if (ImGui::SmallButton(ICON_SETTINGS)) { m_showProps = true; m_selectTab = kWinProps; }
+    if (ColorSmallButton(ICON_SETTINGS)) { m_showProps = true; m_selectTab = kWinProps; }
     ImGui::SetItemTooltip("Properties (F4)");
     ImGui::EndDisabled();
     ImGui::PopStyleColor();
@@ -2291,7 +2534,8 @@ void MasterApp::DrawSolutionExplorer()
         ImGui::SetNextItemOpen(true, ImGuiCond_Once);
         const bool solSel = m_selKind == SelKind::Solution;
         const bool solOpen = ImGui::TreeNodeEx("##sol", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow | (solSel ? ImGuiTreeNodeFlags_Selected : 0),
-                                               ICON_LAYERS "  Solution '%s' (1 of 1 project)", m_proj.name.c_str());
+                                               "%s", "");
+        TreeLabel(ICON_LAYERS, kIcoSolution, "Solution '" + m_proj.name + "' (1 of 1 project)");
         if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) Select(SelKind::Solution, "");
         if (ImGui::BeginPopupContextItem("##solctx"))
         {
@@ -2304,10 +2548,9 @@ void MasterApp::DrawSolutionExplorer()
             if (m_collapseAll) ImGui::SetNextItemOpen(true);
             const bool projSel = m_selKind == SelKind::Project;
             ImFont* bold = Glass::GetFonts().bold;
-            if (bold) ImGui::PushFont(bold);
             const bool projOpen = ImGui::TreeNodeEx("##proj", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow | (projSel ? ImGuiTreeNodeFlags_Selected : 0),
-                                                    ICON_PACKAGE "  %s", m_proj.name.c_str());
-            if (bold) ImGui::PopFont();
+                                                    "%s", "");
+            TreeLabel(ICON_PACKAGE, kIcoProject, m_proj.name, 0, bold);
             if (ImGui::IsItemClicked() || ImGui::IsItemClicked(ImGuiMouseButton_Right)) Select(SelKind::Project, "");
             if (ImGui::BeginDragDropTarget())
             {
@@ -2504,23 +2747,37 @@ void MasterApp::DrawEditor()
             bool openTab = true;
             ImGuiTabItemFlags f = t.Dirty() ? ImGuiTabItemFlags_UnsavedDocument : 0;
             if (t.select) { f |= ImGuiTabItemFlags_SetSelected; t.select = false; }
-            const std::string label = FileName(t.path) + "###" + t.path;
+            const std::string label = std::string(IconPad()) + FileName(t.path) + "###" + t.path;
             const bool shown = ImGui::BeginTabItem(label.c_str(), &openTab, f);
+            {
+                // The file's icon in its colour, where the label's leading spaces leave room for it.
+                static ImVec2 lastTab(-1, -1);
+                const ImVec2 mn = ImGui::GetItemRectMin();
+                if (i == 0) lastTab = ImVec2(-1, -1);
+                if (mn.x != lastTab.x || mn.y != lastTab.y)
+                {
+                    const char* icon;
+                    ImU32 col;
+                    FileIcon(t.path, icon, col);
+                    ImGui::GetWindowDrawList()->AddText(ImVec2(mn.x + ImGui::GetStyle().FramePadding.x, mn.y + ImGui::GetStyle().FramePadding.y), col, icon);
+                    lastTab = mn;
+                }
+            }
             ImGui::SetItemTooltip("%s", t.path.c_str());
             if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) closeAsk = (int)i;
             if (ImGui::BeginPopupContextItem())
             {
-                if (ImGui::MenuItem(("Save " + FileName(t.path)).c_str(), "Ctrl+S", false, t.Dirty())) SaveTab(t);
-                if (ImGui::MenuItem("Close", "Ctrl+F4")) closeAsk = (int)i;
-                if (ImGui::MenuItem("Close All But This")) closeOthers = (int)i;
+                if (IconItem(ICON_SAVE, kIcoBlue, "Save " + FileName(t.path), "Ctrl+S", false, t.Dirty())) SaveTab(t);
+                if (IconItem(nullptr, 0, "Close", "Ctrl+F4")) closeAsk = (int)i;
+                if (IconItem(nullptr, 0, "Close All But This")) closeOthers = (int)i;
                 ImGui::Separator();
-                if (ImGui::MenuItem("Copy Full Path")) ImGui::SetClipboardText(t.path.c_str());
-                if (ImGui::MenuItem("Open Containing Folder"))
+                if (IconItem(ICON_COPY, IconColor(ICON_COPY), "Copy Full Path")) ImGui::SetClipboardText(t.path.c_str());
+                if (IconItem(ICON_FOLDER_OPEN, IconColor(ICON_FOLDER_OPEN), "Open Containing Folder"))
                 {
                     const std::wstring arg = L"/select,\"" + W(t.path) + L"\"";
                     ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
                 }
-                if (ImGui::MenuItem("Select in Solution Explorer")) { Select(SelKind::File, t.path); m_showSolution = true; }
+                if (IconItem(ICON_LIST, IconColor(ICON_LIST), "Select in Solution Explorer")) { Select(SelKind::File, t.path); m_showSolution = true; }
                 ImGui::EndPopup();
             }
             if (!openTab) closeAsk = (int)i;
@@ -2631,8 +2888,8 @@ void MasterApp::DrawOutput()
                 OpenFile(p.file, p.line, p.error);
             if (ImGui::BeginPopupContextItem())
             {
-                if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText(line.c_str());
-                if (ImGui::MenuItem("Copy All")) ImGui::SetClipboardText(text.c_str());
+                if (IconItem(ICON_COPY, IconColor(ICON_COPY), "Copy")) ImGui::SetClipboardText(line.c_str());
+                if (IconItem(ICON_COPY, IconColor(ICON_COPY), "Copy All")) ImGui::SetClipboardText(text.c_str());
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -2711,7 +2968,7 @@ void MasterApp::DrawErrorList()
             const bool hit = ImGui::Selectable("##row", false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick);
             if (ImGui::BeginPopupContextItem())
             {
-                if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText((p.code + " " + p.text + " " + Rel(p.file) + "(" + std::to_string(p.line) + ")").c_str());
+                if (IconItem(ICON_COPY, IconColor(ICON_COPY), "Copy")) ImGui::SetClipboardText((p.code + " " + p.text + " " + Rel(p.file) + "(" + std::to_string(p.line) + ")").c_str());
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -2917,7 +3174,34 @@ void MasterApp::DrawPropertyPages()
             break;
         case 7:
             row("Menu Key", "The key that shows and hides the in-game menu, when the code uses Checkbox, SliderInt, ...", [&] {
-                App::MenuKeyCombo("##v", m_pages.menuKey);
+                if (m_captureMenuKey)
+                {
+                    ImGui::Button("Press a key...  (Esc cancels)", ImVec2(-FLT_MIN, 0));
+                    for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_NamedKey_END; ++key)
+                    {
+                        const ImGuiKey imguiKey = (ImGuiKey)key;
+                        if (!ImGui::IsKeyPressed(imguiKey, false)) continue;
+                        if (imguiKey == ImGuiKey_Escape) m_captureMenuKey = false;
+                        else if (imguiKey >= ImGuiKey_A && imguiKey <= ImGuiKey_Z) { m_pages.menuKey = 'A' + (imguiKey - ImGuiKey_A); m_captureMenuKey = false; }
+                        else if (imguiKey >= ImGuiKey_0 && imguiKey <= ImGuiKey_9) { m_pages.menuKey = '0' + (imguiKey - ImGuiKey_0); m_captureMenuKey = false; }
+                        else if (imguiKey >= ImGuiKey_F1 && imguiKey <= ImGuiKey_F12) { m_pages.menuKey = VK_F1 + (imguiKey - ImGuiKey_F1); m_captureMenuKey = false; }
+                        else
+                        {
+                            const int map[] = { VK_INSERT, VK_HOME, VK_END, VK_DELETE, VK_PRIOR, VK_NEXT, VK_PAUSE, VK_SCROLL };
+                            const ImGuiKey keys[] = { ImGuiKey_Insert, ImGuiKey_Home, ImGuiKey_End, ImGuiKey_Delete,
+                                ImGuiKey_PageUp, ImGuiKey_PageDown, ImGuiKey_Pause, ImGuiKey_ScrollLock };
+                            for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); ++i)
+                                if (imguiKey == keys[i]) { m_pages.menuKey = map[i]; m_captureMenuKey = false; break; }
+                        }
+                        break;
+                    }
+                }
+                else
+                {
+                    ImGui::SetNextItemWidth(Px(145));
+                    if (ImGui::Button((std::string(App::MenuKeyName(m_pages.menuKey)) + "##v").c_str(), ImVec2(Px(145), 0)))
+                        m_captureMenuKey = true;
+                }
             });
             break;
         }
@@ -2999,7 +3283,7 @@ void MasterApp::DrawAddNewItem()
             if (!typed) strncpy_s(m_nameBuf, defaultName(i).c_str(), _TRUNCATE);
         }
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddText(ImVec2(c.x + Px(8), c.y + Px(7)), ImGui::GetColorU32(ImGuiCol_Text), kTemplates[i].icon);
+        dl->AddText(ImVec2(c.x + Px(8), c.y + Px(7)), IconColor(kTemplates[i].icon), kTemplates[i].icon);
         dl->AddText(ImVec2(c.x + Px(36), c.y + Px(7)), ImGui::GetColorU32(ImGuiCol_Text), kTemplates[i].name);
         dl->AddText(ImVec2(c.x + ImGui::GetContentRegionAvail().x - Px(60), c.y + Px(7)), ImGui::GetColorU32(ImGuiCol_TextDisabled), "Visual C++");
         ImGui::PopID();
@@ -3207,6 +3491,39 @@ void MasterApp::DrawPopups()
         ImGui::EndPopup();
     }
 
+    // --- A solution with several C++ projects: which one
+    if (m_openPickSln)
+    {
+        m_openPickSln = false;
+        ImGui::OpenPopup("##picksln");
+    }
+    ImGui::SetNextWindowSize(ImVec2(Px(480), 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("##picksln", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        if (Glass::GetFonts().bold) ImGui::PushFont(Glass::GetFonts().bold);
+        ImGui::Text("%s", FileName(m_slnPath).c_str());
+        if (Glass::GetFonts().bold) ImGui::PopFont();
+        ImGui::TextDisabled("The solution has %d C++ projects. Open which one? (It builds as the game's DLL.)", (int)m_slnChoices.size());
+        ImGui::Spacing();
+        std::string pick;
+        for (const SlnChoice& c : m_slnChoices)
+        {
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            if (ImGui::Selectable((std::string(IconPad()) + c.name + "###" + c.path).c_str(), false, 0, ImVec2(Px(440), 0))) pick = c.path;
+            ImGui::GetWindowDrawList()->AddText(at, kIcoProject, ICON_PACKAGE);
+            ImGui::SetItemTooltip("%s", c.path.c_str());
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        if (!pick.empty())
+        {
+            ImGui::CloseCurrentPopup();
+            ImportVcxproj(pick, m_slnPath);
+        }
+        ImGui::EndPopup();
+    }
+
     // --- Choose game
     if (m_openPickGame)
     {
@@ -3276,8 +3593,9 @@ void MasterApp::DrawPopups()
         m_quickSel = list.empty() ? 0 : std::clamp(m_quickSel, 0, (int)list.size() - 1);
         for (size_t i = 0; i < list.size() && i < 30; i++)
         {
-            const char* icon = IsSource(list[i]) ? ICON_CODE : IsCode(list[i]) ? ICON_PAGE : ICON_DOC;
-            if (ImGui::Selectable((std::string(icon) + "  " + FileName(list[i]) + "###" + list[i]).c_str(), (int)i == m_quickSel)) { OpenFile(list[i]); ImGui::CloseCurrentPopup(); }
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            if (ImGui::Selectable((std::string(IconPad()) + FileName(list[i]) + "###" + list[i]).c_str(), (int)i == m_quickSel)) { OpenFile(list[i]); ImGui::CloseCurrentPopup(); }
+            ImGui::GetWindowDrawList()->AddText(at, FileColorOf(list[i]), FileIconOf(list[i]));
             ImGui::SameLine(Px(260));
             ImGui::TextDisabled("%s", Rel(list[i]).c_str());
         }

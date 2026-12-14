@@ -61,8 +61,15 @@ private:
         std::string includeDirs, libDirs, libs, defines; // ';'-separated, relative to dir or absolute
         std::vector<std::string> filters;
         std::vector<ProjFile> files;
+        std::string vcxproj, sln; // full paths, when the project was made from a Visual Studio one
     };
-    bool OpenProject(const std::string& path);    // a .x90proj, or a folder (made a project if it isn't one)
+    bool OpenProject(const std::string& path);    // a .x90proj, .sln / .slnx / .vcxproj, or a folder (made a project if it isn't one)
+    // Makes (or refreshes) <project>.x90proj next to a .vcxproj from its files, filters and settings, then opens it.
+    bool ImportVcxproj(const std::string& vcxproj, const std::string& sln);
+    struct SlnChoice { std::string name, path; };
+    std::vector<SlnChoice> m_slnChoices; // a solution with several C++ projects: the one to open
+    std::string m_slnPath;
+    bool m_openPickSln = false;
     bool CreateProject(const std::string& parent, const std::string& name, const std::string& target, std::string& error);
     void CloseProject();
     void SaveProject();
@@ -222,6 +229,7 @@ private:
     const char* m_selectTab = nullptr; // a docked window to bring to the front of its tab group
     bool m_openNewProject = false, m_openNewFilter = false, m_openRemove = false, m_openQuickOpen = false;
     bool m_openPages = false, m_openAddNew = false, m_openPickGame = false;
+    bool m_captureMenuKey = false;
     char m_nameBuf[260] = {}, m_locBuf[520] = {}, m_targetBuf[260] = {};
     std::string m_popupFilter;  // the filter New Item / New Filter / Existing Item go into
     std::string m_popupPath;    // what Remove acts on (path, or "filter:<name>")

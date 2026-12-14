@@ -942,7 +942,8 @@ struct Registrar
 
 // Entry points. /alternatename makes each optional: leave one out and it falls back to an empty default.
 // A project of several .cpp files (x90 master) defines MEMHOOK_NO_IMPL in all of them and includes this
-// header once more without it (x90_main.cpp), so these definitions, DllMain and the entry point exist once.
+// header once more without it (x90_main.cpp), so these definitions and the entry point exist once. The code
+// may have its own DllMain: the C runtime calls it as usual.
 extern "C" void OnRun(const char* args);
 extern "C" int memhook_UserMain(int argc, char** argv);
 extern "C" void OnEnable();
@@ -2635,35 +2636,35 @@ inline void UnloadSelf()
 } // namespace memhook
 
 #ifndef MEMHOOK_NO_IMPL
-BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
+// The DLL's entry point (x90 links with /ENTRY:memhook_Entry): reroutes this DLL's imports, then
+// starts the C runtime - which runs your global variables' constructors and your own DllMain, if the
+// code has one - under the shield, so a failure there unloads this build instead of taking the game
+// down. The library starts right after the runtime, and stops just before it on unload.
+extern "C" BOOL WINAPI _DllMainCRTStartup(HINSTANCE, DWORD, LPVOID);
+namespace memhook::shield
+{
+inline void LibraryMain(HINSTANCE, DWORD reason, LPVOID reserved)
 {
     // FreeLibrary while the game runs on (not the game exiting): unhook and stop everything of ours.
     if (reason == DLL_PROCESS_DETACH && !reserved) memhook::UnloadSelf();
     if (reason == DLL_PROCESS_ATTACH)
     {
-        DisableThreadLibraryCalls(h);
 #ifndef _DLL // a small DLL shares stdout with the game: leave its buffering alone
         // Unbuffered: printf / std::cout text shows up at once, not when 4 KB have piled up.
         setvbuf(stdout, nullptr, _IONBF, 0);
         setvbuf(stderr, nullptr, _IONBF, 0);
 #endif
-        memhook::shield::InstallProcessHandlers();
-        memhook::shield::g_own[0].h = CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
+        InstallProcessHandlers();
+        g_own[0].h = CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
     }
-    return TRUE;
 }
-
-// The DLL's entry point (x90 links with /ENTRY:memhook_Entry): reroutes this DLL's imports, then
-// starts the C runtime - which runs your global variables' constructors and DllMain - under the
-// shield, so a failure there unloads this build instead of taking the game down.
-extern "C" BOOL WINAPI _DllMainCRTStartup(HINSTANCE, DWORD, LPVOID);
-namespace memhook::shield
-{
 struct StartCall { HINSTANCE h; DWORD reason; LPVOID reserved; BOOL ok; };
 inline void CallStartup(void* p)
 {
     StartCall* s = (StartCall*)p;
+    if (s->reason == DLL_PROCESS_DETACH) LibraryMain(s->h, s->reason, s->reserved);
     s->ok = _DllMainCRTStartup(s->h, s->reason, s->reserved);
+    if (s->reason == DLL_PROCESS_ATTACH && s->ok) LibraryMain(s->h, s->reason, s->reserved);
 }
 } // namespace memhook::shield
 extern "C" BOOL WINAPI memhook_Entry(HINSTANCE h, DWORD reason, LPVOID reserved)
