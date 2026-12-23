@@ -618,6 +618,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         ic.GlyphOffset = ImVec2(0, size * 0.18f);
         io.Fonts->AddFontFromFileTTF(iconPath, size * 0.92f, &ic, iconRanges.Data);
     };
+    // Program names and window titles aren't all plain English: accents, Greek, Cyrillic, dashes, quotes, TM.
+    // Lighter oversampling than the main set, which keeps the atlas small.
+    auto mergeMore = [&](const char* path, float size) {
+        static const ImWchar kMore[] = { 0x0100, 0x017F, 0x0370, 0x03FF, 0x0400, 0x045F, 0x0490, 0x0491, 0x2010, 0x2027,
+                                         0x2030, 0x203A, 0x20AC, 0x20AC, 0x2116, 0x2116, 0x2122, 0x2122, 0 };
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
+        ImFontConfig more = ui;
+        more.MergeMode = true;
+        more.OversampleH = 2;
+        more.OversampleV = 1;
+        io.Fonts->AddFontFromFileTTF(path, size, &more, kMore);
+    };
+    mergeMore("C:\\Windows\\Fonts\\segoeui.ttf", uiSize);
     mergeIcons(uiSize);
 
     // Semibold for emphasis (primary buttons, brand), and a larger cut for headings.
@@ -626,6 +639,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     if (GetFileAttributesA(boldPath) != INVALID_FILE_ATTRIBUTES)
     {
         gf.bold = io.Fonts->AddFontFromFileTTF(boldPath, uiSize, &ui);
+        mergeMore(boldPath, uiSize);
         mergeIcons(uiSize);
         gf.title = io.Fonts->AddFontFromFileTTF(boldPath, uiSize * 1.3f, &ui);
         mergeIcons(uiSize * 1.3f);
@@ -808,7 +822,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         // Nothing touched for a while: redraw at the idle rate, waking at once for input and every
         // 15 ms for Background() (which keeps freezes written between frames).
         const uint64_t now = GetTickCount64();
-        if (now - g_lastInput >= kActiveMs && now - g_lastRender < kIdleFrameMs)
+        if (now - g_lastInput >= kActiveMs && now - g_lastRender < kIdleFrameMs && !Glass::Animating())
         {
             const DWORD wait = (DWORD)std::min<uint64_t>(15, kIdleFrameMs - (now - g_lastRender));
             MsgWaitForMultipleObjects(0, nullptr, FALSE, wait, QS_ALLINPUT);

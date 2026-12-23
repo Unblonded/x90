@@ -226,9 +226,15 @@ struct ImGuiLook
     bool    On = false;                                         // rounded dock cards, pill tabs, chevrons, small filled checkboxes, ...
     ImU32   Ink = IM_COL32(12, 13, 16, 255);                    // what is drawn on top of the accent colour (check marks)
     ImU32   (*IconTint)(unsigned int c, ImU32 col) = NULL;      // colour for an icon glyph (private use area) in a text drawn in `col`
+    bool    Motion = true;                                      // LookAnim eases; false: it jumps straight to the target
+    int     MovingFrame = -1;                                   // last frame in which something was still on its way
 };
 extern IMGUI_API ImGuiLook GImGuiLook;
 IMGUI_API float LookTitleExtra(); // extra height of title bars and tab strips (0 when the look is off)
+// Eases a value kept under `id` towards `target` (`rate`: higher is quicker) and returns where it is now.
+// from_zero: for hover-like effects, which start at 0 whenever the item wasn't drawn last frame. Otherwise the
+// value starts out at its target, so nothing plays when a widget first shows up.
+IMGUI_API float LookAnim(ImGuiID id, float target, float rate, bool from_zero, float eps = 0.01f);
 #endif
 
 //-----------------------------------------------------------------------------

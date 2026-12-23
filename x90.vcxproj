@@ -97,6 +97,7 @@
     <ClCompile Include="src\code\netsniff.cpp" />
     <ClCompile Include="src\code\netdecode.cpp" />
     <ClCompile Include="src\app\speedview.cpp" />
+    <ClCompile Include="src\app\startview.cpp" />
     <ClCompile Include="src\code\embedded.cpp" />
     <ClCompile Include="src\code\overlay.cpp" />
     <ClCompile Include="src\code\unitydump.cpp" />

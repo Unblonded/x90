@@ -45,15 +45,20 @@ void Halo(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, ImVec4 col, floa
     }
 }
 
-// A card's outline: a hairline all round (in the accent colour on the focused one), with a little light
-// catching its top edge.
-void DecoratePane(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, bool focused)
+ImU32 Mix(ImU32 a, ImU32 b, float t)
+{
+    return ImGui::ColorConvertFloat4ToU32(ImLerp(ImGui::ColorConvertU32ToFloat4(a), ImGui::ColorConvertU32ToFloat4(b), t));
+}
+
+// A card's outline: a hairline all round (going to the accent colour as `focus` nears 1), with a little
+// light catching its top edge.
+void DecoratePane(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float focus)
 {
     dl->PushClipRect(p0, p1, false);
     const ImVec2 a(p0.x + 0.5f, p0.y + 0.5f), b(p1.x - 0.5f, p1.y - 0.5f);
-    dl->AddRect(a, b, focused ? Col(Glass::kAccent, 0.38f) : IM_COL32(255, 255, 255, 18), rounding);
+    dl->AddRect(a, b, Mix(IM_COL32(255, 255, 255, 18), Col(Glass::kAccent, 0.38f), focus), rounding);
     const float inset = ImMax(rounding, 1.f);
-    SpecularLine(dl, p0.x + inset, p1.x - inset, p0.y + 0.5f, focused ? Col(Glass::kAccentHi, 0.60f) : IM_COL32(255, 255, 255, 30));
+    SpecularLine(dl, p0.x + inset, p1.x - inset, p0.y + 0.5f, Mix(IM_COL32(255, 255, 255, 30), Col(Glass::kAccentHi, 0.60f), focus));
     dl->PopClipRect();
 }
 
@@ -239,7 +244,7 @@ void ApplyPalette(ImGuiStyle& s)
     c[ImGuiCol_NavCursor] = A(accent, 0.80f);
     c[ImGuiCol_NavWindowingHighlight] = hi;
     c[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.50f);
-    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.55f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.42f);
 
     g_textRgb = ImGui::ColorConvertFloat4ToU32(c[ImGuiCol_Text]) & ~IM_COL32_A_MASK;
     GImGuiLook.On = true;
@@ -267,7 +272,7 @@ static void DrawBackdrop(ImGuiViewport* vp)
                                                     mono ? IM_COL32(8, 8, 9, 200) : IM_COL32(7, 8, 12, 200));
 }
 
-ImGuiID DockSpace()
+ImGuiID DockSpace(const std::function<void()>& instead)
 {
     // DockSpaceOverViewport with a margin round it. The window has to keep that function's name: the
     // dockspace's id comes from it, and saved layouts are stored under that id.
@@ -289,9 +294,11 @@ ImGuiID DockSpace()
     ImGui::PopStyleVar(3);
     const ImGuiID id = ImGui::GetID("DockSpace");
     // Tabs carry their own close buttons; the per-pane X would just duplicate them.
-    ImGui::DockSpace(id, ImVec2(0.f, 0.f), (ImGuiDockNodeFlags)ImGuiDockNodeFlags_NoCloseButton);
-    ImGui::End();
+    const int keep = instead ? (int)ImGuiDockNodeFlags_KeepAliveOnly : 0;
+    ImGui::DockSpace(id, ImVec2(0.f, 0.f), (ImGuiDockNodeFlags)((int)ImGuiDockNodeFlags_NoCloseButton | keep));
     ImGui::PopStyleColor();
+    if (instead) instead();
+    ImGui::End();
     return id;
 }
 
@@ -299,6 +306,139 @@ void DrawBackdrop()
 {
     // Every viewport, so panels dragged out into their own OS windows keep the look.
     for (ImGuiViewport* vp : ImGui::GetPlatformIO().Viewports) DrawBackdrop(vp);
+}
+
+void SetMotion(bool on) { GImGuiLook.Motion = on; }
+
+static double g_animUntil = 0; // something outside LookAnim is moving until then (ImGui time)
+
+bool Animating()
+{
+    const ImGuiContext* g = GImGui;
+    return g && (GImGuiLook.MovingFrame >= g->FrameCount - 1 || g->Time < g_animUntil);
+}
+
+float Animate(const char* id, float target, float rate, float eps) { return LookAnim(ImGui::GetID(id), target, rate, false, eps); }
+float Fade(ImGuiID id, bool on, float rate) { return LookAnim(ImHashStr("##fade", 0, id), on ? 1.f : 0.f, rate, true); }
+
+float Reveal(float age, float delay, float length)
+{
+    if (!GImGuiLook.Motion) return 1.f;
+    const float left = 1.f - ImSaturate((age - delay) / length);
+    if (left > 0.f) g_animUntil = ImMax(g_animUntil, GImGui->Time + 0.1);
+    return 1.f - left * left * left;
+}
+
+// A window that just came up eases in: menus drop into place, dialogs and panels grow the last few percent,
+// a docked pane's contents rise when its tab is picked. Done on the finished vertices, so no window has to
+// know about it. `w` is the root window; what its child windows drew moves with it.
+static void EaseIn(ImGuiWindow* w)
+{
+    struct Seen
+    {
+        int frame = -2;
+        float age = 0.f;
+    };
+    static std::unordered_map<ImGuiID, Seen> seen;
+    ImGuiContext& g = *GImGui;
+    Seen& s = seen[w->ID];
+    if (s.frame < g.FrameCount - 1) s.age = 0.f;
+    else s.age += ImMin(g.IO.DeltaTime, 1.f / 30.f);
+    s.frame = g.FrameCount;
+
+    const bool tooltip = (w->Flags & ImGuiWindowFlags_Tooltip) != 0, modal = (w->Flags & ImGuiWindowFlags_Modal) != 0;
+    const bool menu = !modal && (w->Flags & ImGuiWindowFlags_Popup) != 0, docked = w->DockIsActive;
+    const float length = tooltip ? 0.10f : menu ? 0.13f : 0.18f;
+    if (!GImGuiLook.Motion || s.age >= length) return;
+    g_animUntil = g.Time + 0.1;
+    const float left = 1.f - s.age / length, t = 1.f - left * left * left; // fast, then settling
+
+    const float em = g.FontSize;
+    const float dy = docked ? (1.f - t) * em * 0.45f : menu ? (t - 1.f) * em * 0.45f : 0.f;
+    const float scale = docked || menu || tooltip ? 1.f : 0.965f + 0.035f * t;
+    const ImVec2 mid(w->Pos.x + w->Size.x * 0.5f, w->Pos.y + w->Size.y * 0.5f);
+    auto move = [&](ImVec2 p) { return ImVec2(mid.x + (p.x - mid.x) * scale, mid.y + (p.y - mid.y) * scale + dy); };
+    for (ImGuiWindow* c : g.Windows)
+    {
+        if (!c->Active || c->Hidden || c->RootWindow != w) continue;
+        for (ImDrawVert& v : c->DrawList->VtxBuffer)
+        {
+            v.pos = move(v.pos);
+            const ImU32 a = (ImU32)((float)((v.col >> IM_COL32_A_SHIFT) & 0xFF) * t + 0.5f);
+            v.col = (v.col & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
+        }
+        for (ImDrawCmd& cmd : c->DrawList->CmdBuffer)
+        {
+            const ImVec2 a = move(ImVec2(cmd.ClipRect.x, cmd.ClipRect.y)), b = move(ImVec2(cmd.ClipRect.z, cmd.ClipRect.w));
+            // A docked pane's contents must not leave their card on the way.
+            cmd.ClipRect = docked ? ImVec4(ImMax(a.x, w->Pos.x), ImMax(a.y, w->Pos.y), ImMin(b.x, w->Pos.x + w->Size.x), ImMin(b.y, w->Pos.y + w->Size.y))
+                                  : ImVec4(a.x, a.y, b.x, b.y);
+            if (cmd.ClipRect.z < cmd.ClipRect.x) cmd.ClipRect.z = cmd.ClipRect.x;
+            if (cmd.ClipRect.w < cmd.ClipRect.y) cmd.ClipRect.w = cmd.ClipRect.y;
+        }
+    }
+}
+
+namespace
+{
+struct ToastItem
+{
+    const char* icon;
+    std::string title, text;
+    ImVec4 color;
+    float age = 0.f;
+    float slot = -1.f; // eased position in the stack, 0 = lowest
+};
+std::vector<ToastItem> g_toasts;
+} // namespace
+
+void Toast(const char* icon, const std::string& title, const std::string& text, const ImVec4& color)
+{
+    if (g_toasts.size() >= 4) g_toasts.erase(g_toasts.begin());
+    g_toasts.push_back({ icon, title, text, color });
+}
+
+void DrawToasts()
+{
+    if (g_toasts.empty()) return;
+    constexpr float kIn = 0.22f, kOut = 0.25f, kStay = 3.6f;
+    ImGuiContext& g = *GImGui;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList(const_cast<ImGuiViewport*>(vp));
+    ImFont *font = ImGui::GetFont(), *bold = GetFonts().bold ? GetFonts().bold : font;
+    const float em = g.FontSize, dt = ImMin(g.IO.DeltaTime, 1.f / 20.f);
+    const float h = IM_ROUND(em * 3.3f), gap = IM_ROUND(em * 0.5f), margin = em * 1.1f, wMax = em * 24.f;
+    g_animUntil = ImMax(g_animUntil, g.Time + 0.1);
+    int slot = (int)g_toasts.size() - 1;
+    for (ToastItem& t : g_toasts)
+    {
+        t.age += dt;
+        if (t.slot < 0.f) t.slot = (float)slot;
+        t.slot += ((float)slot - t.slot) * (1.f - expf(-dt * 14.f));
+        slot--;
+        float in = GImGuiLook.Motion ? ImSaturate(t.age / kIn) : 1.f, out = ImSaturate((t.age - kStay) / kOut);
+        in = 1.f - (1.f - in) * (1.f - in) * (1.f - in);
+        const float alpha = in * (1.f - out);
+        const float titleW = bold->CalcTextSizeA(em, FLT_MAX, 0.f, t.title.c_str()).x, textW = font->CalcTextSizeA(em, FLT_MAX, 0.f, t.text.c_str()).x;
+        const float w = ImMin(IM_ROUND(em * 4.2f + ImMax(titleW, textW)), wMax);
+        const ImVec2 p1(vp->WorkPos.x + vp->WorkSize.x - margin + (1.f - in) * em * 2.5f, vp->WorkPos.y + vp->WorkSize.y - margin - t.slot * (h + gap));
+        const ImVec2 p0(p1.x - w, p1.y - h);
+        const float r = em * 0.6f;
+        auto col = [&](ImVec4 c) { c.w *= alpha; return ImGui::ColorConvertFloat4ToU32(c); };
+        Halo(dl, p0, p1, r, ImVec4(0, 0, 0, 0.40f * alpha), em * 1.1f);
+        dl->AddRectFilled(p0, p1, col(ImVec4(0.105f, 0.112f, 0.137f, 0.98f)), r);
+        dl->AddRectFilled(p0, p1, col(ImVec4(t.color.x, t.color.y, t.color.z, 0.07f)), r);
+        dl->AddRect(p0, p1, col(ImVec4(t.color.x, t.color.y, t.color.z, 0.34f)), r);
+        const ImVec2 mid(p0.x + em * 1.7f, (p0.y + p1.y) * 0.5f);
+        dl->AddCircleFilled(mid, em * 0.95f, col(ImVec4(t.color.x, t.color.y, t.color.z, 0.16f)));
+        const ImVec2 is = font->CalcTextSizeA(em, FLT_MAX, 0.f, t.icon);
+        dl->AddText(font, em, ImVec2(IM_ROUND(mid.x - is.x * 0.5f), IM_ROUND(mid.y - is.y * 0.5f)), col(t.color), t.icon);
+        const ImVec4 clip(p0.x, p0.y, p1.x - em * 0.7f, p1.y);
+        const float x = p0.x + em * 3.2f, ty = t.text.empty() ? mid.y - em * 0.5f : mid.y - em * 1.08f;
+        dl->AddText(bold, em, ImVec2(x, ty), col(g.Style.Colors[ImGuiCol_Text]), t.title.c_str(), nullptr, 0.f, &clip);
+        dl->AddText(font, em, ImVec2(x, mid.y + em * 0.08f), col(g.Style.Colors[ImGuiCol_TextDisabled]), t.text.c_str(), nullptr, 0.f, &clip);
+    }
+    g_toasts.erase(std::remove_if(g_toasts.begin(), g_toasts.end(), [&](const ToastItem& t) { return t.age >= kStay + kOut; }), g_toasts.end());
 }
 
 void DecorateWindows()
@@ -319,9 +459,11 @@ void DecorateWindows()
             ImGuiDockNode* n = w->DockNode;
             if (n->VisibleWindow != w) continue;
             const bool focused = g.NavWindow && g.NavWindow->RootWindow == w;
+            const float focus = LookAnim(ImHashStr("##focus", 0, n->ID), focused ? 1.f : 0.f, 14.f, false);
+            if (w->Viewport == mainVp) EaseIn(w); // its contents only: the card around them stays put
             const bool card = ImGui::DockNodeGetRootNode(n)->IsDockSpace(); // else part of a floating group
             DecoratePane(w->DrawList, n->Pos, ImVec2(n->Pos.x + n->Size.x, n->Pos.y + n->Size.y),
-                         card ? g.Style.WindowRounding : 0.f, focused);
+                         card ? g.Style.WindowRounding : 0.f, focus);
         }
         else if (!(w->Flags & ImGuiWindowFlags_ChildWindow) || (w->Flags & ImGuiWindowFlags_Popup))
         {
@@ -329,7 +471,9 @@ void DecorateWindows()
                 Shadow(w->DrawList, w->Pos, p1, w->WindowRounding, mainVp->Pos,
                        ImVec2(mainVp->Pos.x + mainVp->Size.x, mainVp->Pos.y + mainVp->Size.y));
             const bool plain = (w->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip)) != 0;
-            DecoratePane(w->DrawList, w->Pos, p1, w->WindowRounding, w == focusedRoot && !plain);
+            DecoratePane(w->DrawList, w->Pos, p1, w->WindowRounding,
+                         plain ? 0.f : LookAnim(ImHashStr("##focus", 0, w->ID), w == focusedRoot ? 1.f : 0.f, 14.f, false));
+            if (w->Viewport == mainVp && w->RootWindow == w) EaseIn(w);
         }
     }
 }
@@ -590,15 +734,13 @@ void AsmLogo(ImDrawList* dl, ImVec2 p0, float s, ImFont* mono)
 
 bool SegmentedButton(const char* label, bool on)
 {
-    if (on)
-    {
-        const ImVec4 fill(kAccent.x, kAccent.y, kAccent.z, 0.26f);
-        ImGui::PushStyleColor(ImGuiCol_Button, fill);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fill);
-    }
-    else ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    const ImVec4 lit(kAccent.x, kAccent.y, kAccent.z, 0.26f);
+    const float t = LookAnim(ImHashStr("##lit", 0, ImGui::GetID(label)), on ? 1.f : 0.f, 18.f, false);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_Button), lit, t));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered), lit, t));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImLerp(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), ImGui::GetStyleColorVec4(ImGuiCol_Text), t));
     const bool pressed = ImGui::Button(label);
-    ImGui::PopStyleColor(on ? 2 : 1);
+    ImGui::PopStyleColor(3);
     return pressed;
 }
 
@@ -625,9 +767,10 @@ bool AccentButton(const char* label, const ImVec2& sizeArg)
         if (bold) ImGui::PopFont();
         return none;
     }
-    if (hovered) Halo(dl, p0, p1, r, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.16f), ImGui::GetFontSize() * 0.4f);
+    const float lit = Fade(ImGui::GetID(label), hovered, hovered ? 22.f : 12.f);
+    if (lit > 0.f) Halo(dl, p0, p1, r, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.22f * lit), ImGui::GetFontSize() * 0.55f);
     // A slight top-to-bottom shade and a light top edge, so it reads as raised.
-    const ImVec4 fill = held ? kAccentDeep : hovered ? ImLerp(kAccent, kAccentHi, 0.45f) : kAccent;
+    const ImVec4 fill = held ? kAccentDeep : ImLerp(kAccent, kAccentHi, 0.45f * lit);
     const int v0 = dl->VtxBuffer.Size;
     dl->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), r);
     ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, p0, ImVec2(p0.x, p1.y),

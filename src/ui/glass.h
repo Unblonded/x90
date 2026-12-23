@@ -41,6 +41,23 @@ void SetIconColors(bool on);
 // The colour that goes with an icon (icons.h).
 ImU32 IconColor(const char* icon);
 
+// Motion: hover fades, sliding tabs, windows easing in (on by default).
+void SetMotion(bool on);
+// True while something is still moving, so the main loop keeps drawing at full rate.
+bool Animating();
+// An eased copy of `target`, kept under `id` in the current window. It starts out at the target, and
+// jumps the last `eps`.
+float Animate(const char* id, float target, float rate = 12.f, float eps = 0.01f);
+// 0..1, following `on` smoothly: for hover effects on hand-drawn items. Starts at 0.
+float Fade(ImGuiID id, bool on, float rate = 16.f);
+// 0..1 for something that appeared `age` seconds ago and comes in over `length`, after `delay`. 1 without motion.
+float Reveal(float age, float delay, float length);
+
+// A short message sliding in at the bottom right of the main window, gone after a few seconds.
+void Toast(const char* icon, const std::string& title, const std::string& text, const ImVec4& color);
+// Call once per frame, after DecorateWindows.
+void DrawToasts();
+
 // Soft radial falloff: `col` at the centre easing out to transparent at `radius`.
 void Glow(ImDrawList* dl, ImVec2 center, float radius, ImVec4 col);
 
@@ -72,7 +89,8 @@ float FontPx(const ImFont* font);
 // Call once per frame before any windows are submitted.
 void DrawBackdrop();
 // The dockspace: fills the main window between the title and status bars, with a margin around the cards.
-ImGuiID DockSpace();
+// With `instead`, that is drawn in its place, and the docked panels (not submitted meanwhile) keep their layout.
+ImGuiID DockSpace(const std::function<void()>& instead = nullptr);
 // Call after every window has been submitted, before ImGui::Render().
 void DecorateWindows();
 

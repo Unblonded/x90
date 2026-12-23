@@ -1331,6 +1331,35 @@ ImGuiContext*   GImGui = NULL;
 // x90 (see ImGuiLook in imgui_internal.h)
 ImGuiLook       GImGuiLook;
 float LookTitleExtra() { return GImGuiLook.On ? 2.0f * IM_ROUND(GImGui->FontSize * 0.19f) : 0.0f; }
+float LookAnim(ImGuiID id, float target, float rate, bool from_zero, float eps)
+{
+    if (!GImGuiLook.On || !GImGuiLook.Motion)
+        return target;
+    static ImGuiStorage values, frames;
+    const int now = GImGui->FrameCount, last = frames.GetInt(id, -2);
+    float v = last >= now - 1 ? values.GetFloat(id, target) : from_zero ? 0.0f : target;
+    if (last == now) // asked twice in a frame: only move once
+        return v;
+    if (v != target)
+    {
+        // Frames far apart (the app was idle) count as short ones, or the first step would be the whole way.
+        v += (target - v) * (1.0f - expf(-ImMin(GImGui->IO.DeltaTime, 1.0f / 30.0f) * rate));
+        if (ImFabs(target - v) < eps)
+            v = target;
+        else
+            GImGuiLook.MovingFrame = now;
+    }
+    if (from_zero && v == 0.0f && target == 0.0f) // at rest: nothing to remember
+        return 0.0f;
+    if (frames.Data.Size > 8192)
+    {
+        values.Clear();
+        frames.Clear();
+    }
+    values.SetFloat(id, v);
+    frames.SetInt(id, now);
+    return v;
+}
 
 // Memory Allocator functions. Use SetAllocatorFunctions() to change them.
 // - You probably don't want to modify that mid-program, and if you use global/static e.g. ImVector<> instances you may need to keep them accessible during program destruction.

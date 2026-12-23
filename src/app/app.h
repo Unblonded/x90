@@ -35,6 +35,7 @@
 #include <mutex>
 #include <thread>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct ImFont;
@@ -49,6 +50,16 @@ struct Hotkey
     std::string value;             // value to write / speed
     bool enabled = true;
     bool down = false;             // runtime: held at the last poll
+};
+
+// A value shown live: remembers what it was, so a change can light up its cell for a moment.
+struct LiveValue
+{
+    uint64_t key = 0, hash = 0; // where and as what it was read, and the bytes
+    double changed = -1e9;      // ImGui time of the last change
+    double woke = -1e9;         // ImGui time of the last change after a while without any
+    int frame = -1;             // last frame it was shown
+    void Update(uint64_t readKey, const void* bytes, size_t size); // call each frame with the bytes read
 };
 
 struct WatchEntry
@@ -68,6 +79,7 @@ struct WatchEntry
     std::string error;
     bool selected = false; // row selection in the address list; follows the entry when sorted
     uint64_t resolveTag = 0; // nonzero while "Find pointer path" runs for this entry (survives sort/delete of others)
+    LiveValue live;
 };
 
 // One "find out what writes/accesses this address" tab in the Debugger window. Stopping frees the
@@ -208,8 +220,29 @@ private:
     char m_procFilter[128] = "";
     bool m_hideInaccessible = true;
     bool m_procAppsOnly = true;                      // attach list: only processes with a window
-    std::map<std::string, ImTextureID> m_procIcons;  // exe path -> its icon (0 = has none)
-    ImTextureID ProcIcon(const std::string& path);   // from m_procIcons, loaded the first time
+    std::map<std::string, ImTextureID> m_procIcons;  // exe path (+ "|" for the large one) -> its icon (0 = has none)
+    ImTextureID ProcIcon(const std::string& path, bool large = false); // from m_procIcons, loaded the first time
+    bool HasProcIcon(const std::string& path, bool large) const { return m_procIcons.count(large ? path + "|" : path) != 0; }
+
+    // Start screen (startview.cpp): shown in place of the docked panels until a process is attached
+    bool m_start = false;
+    bool m_startOnLaunch = true;                     // setting
+    float m_startAge = 0.f;                          // seconds on screen
+    uint64_t m_startPanels = 0;                      // OpenPanelBits() when it came up
+    uint64_t m_startPoll = 0;                        // last time the list was asked for
+    bool m_startFocus = false, m_startListed = false;
+    const char* m_startOpened = nullptr;             // the tool that took its place: to be focused once the panels are up
+    char m_startFilter[128] = "";
+    std::future<std::vector<ProcessInfo>> m_startJob;
+    std::vector<ProcessInfo> m_startList;            // programs with a window
+    std::vector<std::string> m_recentProcs;          // exe names attached to before, newest first (saved)
+    void ShowStart();
+    void DrawStart();
+    void PollStartList();
+    uint64_t OpenPanelBits() const;
+    int RecentRank(const std::string& name) const;   // place in m_recentProcs, INT_MAX if not there
+    void RememberProcess(const std::string& name);
+    void OpenMaster();                               // x90 master, as a new process
 
     // Scanner UI
     ScanOptions m_opts;
@@ -221,6 +254,8 @@ private:
 
     // Results
     RowSelection m_resSel;   // scan results (Ctrl/Shift multi-select)
+    std::vector<uint64_t> m_scanCounts;                  // results after scan #1, #2, ... (drawn as bars)
+    std::unordered_map<uint64_t, LiveValue> m_resLive;   // by address, the rows on screen
     int m_watchAnchor = -1;  // address list: last clicked row, for Shift ranges
 
     // Address list
@@ -915,6 +950,7 @@ private:
     int m_accent = 0;              // Glass::kAccents
     bool m_iconColors = true;      // icons in menus, tabs and buttons in colour (Glass::SetIconColors)
     bool m_smoothScroll = true;    // wheel notches glide (Glass::SmoothWheel)
+    bool m_motion = true;          // animations (Glass::SetMotion)
     bool m_showSettings = false;
     int m_settingsPage = 0;
     void DrawSettings();

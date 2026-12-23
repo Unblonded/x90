@@ -421,6 +421,7 @@ void App::Attach(DWORD pid)
     if (m_scanner.Busy())
     {
         Log("Cannot attach while a scan is running");
+        Glass::Toast(ICON_WARNING, "A scan is running", "Attach again when it finishes", kColChanged);
         return;
     }
     Detach();
@@ -428,6 +429,7 @@ void App::Attach(DWORD pid)
     if (!m_proc.Open(pid, err))
     {
         Log(err);
+        Glass::Toast(ICON_ERROR, "Couldn't attach", err, kColErr);
         return;
     }
     m_opts.endAddress = m_proc.MaxAddress();
@@ -435,6 +437,10 @@ void App::Attach(DWORD pid)
     Log("Attached to " + m_proc.Name() + " (PID " + std::to_string(pid) + ", " + (m_proc.Is64() ? "x64" : "x86") +
         "), " + std::to_string(m_proc.Modules().size()) + " modules");
     m_lastProcName = m_proc.Name();
+    RememberProcess(m_lastProcName);
+    m_start = false;
+    Glass::Toast(ICON_LINK, "Attached to " + m_proc.Name(),
+                 "PID " + std::to_string(pid) + ", " + (m_proc.Is64() ? "x64, " : "x86, ") + std::to_string(m_proc.Modules().size()) + " modules", kColOk);
     m_reattachOldPid = 0;
     auto mods = m_proc.Modules();
     if (!mods.empty()) m_hex.GoTo(mods.front().base, false);
@@ -690,6 +696,10 @@ void App::RegisterSettings()
         else if (sscanf(line, "KeepUndo=%d", &v) == 1) app->m_scanner.SetKeepUndo(v != 0);
         else if (sscanf(line, "TempFile=%d", &v) == 1) app->m_scanner.SetUseTempFile(v != 0);
         else if (strncmp(line, "LastProcess=", 12) == 0) app->m_lastProcName = line + 12;
+        else if (strncmp(line, "RecentProcess=", 14) == 0 && line[14])
+        {
+            if (app->m_recentProcs.size() < 8 && app->RecentRank(line + 14) == INT_MAX) app->m_recentProcs.push_back(line + 14);
+        }
         else if (strncmp(line, "GameTable=", 10) == 0)
         {
             // game.exe|C:\path\to\table.x90t ('|' can't be in either)
@@ -776,6 +786,7 @@ void App::RegisterSettings()
         out->appendf("PtrMaxOffset=%s\n", app->m_ptrMaxOffset);
         out->appendf("PtrEndOffsets=%s\n", app->m_ptrEnds);
         if (!app->m_lastProcName.empty()) out->appendf("LastProcess=%s\n", app->m_lastProcName.c_str());
+        for (const auto& p : app->m_recentProcs) out->appendf("RecentProcess=%s\n", p.c_str());
         for (const auto& [game, path] : app->m_gameTables) out->appendf("GameTable=%s|%s\n", game.c_str(), path.c_str());
         for (const auto& t : app->m_cppTabs) out->appendf("CppTab=%s|%s\n", t.name.c_str(), t.file.c_str());
         if (!app->m_cppTabs.empty()) out->appendf("CppTabActive=%d\n", app->m_cppActive);
@@ -842,7 +853,7 @@ std::vector<App::SavedSetting> App::SettingsTable()
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
         I("UiZoom", m_uiZoom, 75, 150), I("Accent", m_accent, 0, Glass::kAccentCount - 1), B("IconColors", m_iconColors),
-        B("SmoothScroll", m_smoothScroll), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
+        B("SmoothScroll", m_smoothScroll), B("Motion", m_motion), B("StartScreen", m_startOnLaunch), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
         I("ChangeFadeMs", *m_hex.ChangeFadeSetting(), 0, 5000),
     };
 }
@@ -867,6 +878,11 @@ uint64_t App::SettingsHash()
     for (const char* c = m_ptrMaxOffset; *c; c++) mix((uint8_t)*c);
     for (const char* c = m_ptrEnds; *c; c++) mix((uint8_t)*c);
     for (char c : m_lastProcName) mix((uint8_t)c);
+    for (const auto& p : m_recentProcs)
+    {
+        for (char c : p) mix((uint8_t)c);
+        mix('|');
+    }
     for (const auto& [game, path] : m_gameTables)
     {
         for (char c : game) mix((uint8_t)c);
@@ -975,6 +991,9 @@ void App::DrawSettings()
              "again the next time you attach to that game (not over a table with unsaved changes).");
         ImGui::Checkbox("Hide processes x90 can't open", &m_hideInaccessible);
         hint("In the Attach to process list.");
+        ImGui::SeparatorText("Startup");
+        ImGui::Checkbox("Show the start screen", &m_startOnLaunch);
+        hint("The list of running programs x90 opens with. Off: straight to the panels.\nView > Start screen shows it at any time.");
         break;
 
     case 1: // Appearance
@@ -1009,7 +1028,9 @@ void App::DrawSettings()
              "it is sharpest at 100%.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Reset##zoom")) m_uiZoom = 100;
-        ImGui::SeparatorText("Scrolling");
+        ImGui::SeparatorText("Motion");
+        ImGui::Checkbox("Animations", &m_motion);
+        hint("Buttons, tabs, menus and windows ease in and out. Off: everything switches at once.");
         ImGui::Checkbox("Smooth scrolling", &m_smoothScroll);
         hint("Mouse-wheel scrolling glides instead of jumping, in every window. Touchpads are smooth either way.");
         ImGui::SeparatorText("Calculator");
@@ -1975,6 +1996,7 @@ void App::Frame()
             const std::string name = m_proc.Name();
             const DWORD oldPid = m_proc.Pid();
             Detach();
+            Glass::Toast(ICON_INFO, name + " closed", m_autoReattach ? "x90 attaches again when it restarts" : "Your address list is kept", kColChanged);
             if (m_autoReattach)
             {
                 m_reattachName = name;
@@ -1990,6 +2012,8 @@ void App::Frame()
         // Settings are loaded by now: with re-attach on, pick up the game x90 was last attached to,
         // whether it's already running or starts later.
         m_startupReattach = true;
+        if (m_recentProcs.empty() && !m_lastProcName.empty()) m_recentProcs.push_back(m_lastProcName);
+        if (m_startOnLaunch && !m_proc.IsOpen()) ShowStart();
         if (m_autoReattach && !m_lastProcName.empty() && !m_proc.IsOpen())
         {
             m_reattachName = m_lastProcName;
@@ -2003,9 +2027,18 @@ void App::Frame()
     Glass::SetIconColors(m_iconColors);
     Glass::SetUserZoom(m_uiZoom / 100.f);
     Glass::SetSmoothScroll(m_smoothScroll);
+    Glass::SetMotion(m_motion);
 
     bool wasBusy = m_scanner.Busy();
     m_scanner.Update();
+    if (!m_scanner.Busy())
+    {
+        // How many were left after each scan. Undo and New Scan shorten it again.
+        const ScanState& s = m_scanner.State();
+        const size_t n = m_scanner.HasResults() ? (size_t)s.scanNumber : 0;
+        m_scanCounts.resize(n);
+        if (n) m_scanCounts[n - 1] = s.Count();
+    }
     if (wasBusy && !m_scanner.Busy())
     {
         if (!m_scanner.LastError().empty()) Log(m_scanner.LastError());
@@ -2048,7 +2081,9 @@ void App::Frame()
     Glass::PrepareWindow("##statusbar");
     DrawStatusBar();
     Glass::PrepareMain();
-    const ImGuiID dock = Glass::DockSpace();
+    if (m_start && (m_proc.IsOpen() || OpenPanelBits() != m_startPanels)) m_start = false; // attached, or a panel was opened
+    const bool start = m_start;
+    const ImGuiID dock = start ? Glass::DockSpace([this] { DrawStart(); }) : Glass::DockSpace();
     if (!m_layoutInit)
     {
         m_layoutInit = true;
@@ -2059,16 +2094,19 @@ void App::Frame()
         m_forceLayout = false;
     }
 
-    if (m_showScanner) DrawScanner();
-    if (m_showResults) DrawResults();
-    if (m_showHex) m_hex.Draw(kWinHex, &m_showHex, m_proc);
-    if (m_showWatch) DrawAddressList();
-    if (m_showRegions) DrawRegions();
-    if (m_showModules) DrawModules();
-    if (m_showLog) DrawLog();
+    if (!start)
+    {
+        if (m_showScanner) DrawScanner();
+        if (m_showResults) DrawResults();
+        if (m_showHex) m_hex.Draw(kWinHex, &m_showHex, m_proc);
+        if (m_showWatch) DrawAddressList();
+        if (m_showRegions) DrawRegions();
+        if (m_showModules) DrawModules();
+        if (m_showLog) DrawLog();
+    }
     // Startup: the bottom dock opens on the Address List, not the Log. ImGui selects the last tab when it
     // builds the tab bar, and that is the Log; a tab picked last session other than the Log is kept.
-    if (m_startTabFrames > 0)
+    if (m_startTabFrames > 0 && !start)
     {
         m_startTabFrames--;
         ImGuiWindow* log = ImGui::FindWindowByName(kWinLog);
@@ -2120,7 +2158,45 @@ void App::Frame()
     Glass::PrepareMain(); // the modals open over the main window
     DrawProcessPicker();
     DrawEditValuePopup();
+    if (!start && m_startOpened) // the panels coming up took the focus
+    {
+        ImGui::SetWindowFocus(m_startOpened);
+        m_startOpened = nullptr;
+    }
+    if (start) // a tool window that lives in the dock was opened: it needs the panels' layout back
+        for (ImGuiWindow* w : GImGui->Windows)
+            if (w->Active && w->DockIsActive && w->DockNode && ImGui::DockNodeGetRootNode(w->DockNode)->IsDockSpace()) m_start = false;
     Glass::DecorateWindows();
+    Glass::DrawToasts();
+}
+
+void LiveValue::Update(uint64_t readKey, const void* bytes, size_t size)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < size; i++) h = (h ^ ((const uint8_t*)bytes)[i]) * 1099511628211ull;
+    const double now = ImGui::GetTime();
+    const int f = ImGui::GetFrameCount();
+    if (readKey != key || frame < f - 1) changed = woke = -1e9; // another address or type, or off screen for a while: not a change
+    else if (h != hash)
+    {
+        if (now - changed > 1.5) woke = now;
+        changed = now;
+    }
+    key = readKey, hash = h, frame = f;
+}
+
+// Marks a value that is changing, in the current table cell: a small dot at its right edge while it keeps
+// changing. One that had been still also lights up the cell for a moment.
+static void DrawLive(const LiveValue& v)
+{
+    const double now = ImGui::GetTime();
+    const float dot = 1.f - (float)ImClamp((now - v.changed - 0.3) / 0.6, 0.0, 1.0), wash = 1.f - (float)ImMin(1.0, (now - v.woke) / 0.8);
+    const ImVec4& c = Glass::kAccent;
+    if (wash > 0.f) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, 0.26f * wash * wash)));
+    if (dot <= 0.f) return;
+    const ImRect cell = ImGui::TableGetCellBgRect(GImGui->CurrentTable, ImGui::TableGetColumnIndex());
+    const float mid = ImGui::GetCursorScreenPos().y + ImGui::GetTextLineHeight() * 0.5f;
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(cell.Max.x - Px(9), mid), Px(2.5f), ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, 0.9f * dot)));
 }
 
 void App::SetupDefaultLayout(unsigned int id)
@@ -2225,11 +2301,17 @@ void App::DrawMenuBar()
         ImGui::MenuItem(kWinLog, nullptr, &m_showLog);
         ImGui::MenuItem(kWinDecompile, nullptr, &m_showDecompile);
         ImGui::Separator();
+        if (ImGui::MenuItem("Start screen", nullptr, m_start, !m_proc.IsOpen()))
+        {
+            if (m_start) m_start = false;
+            else ShowStart();
+        }
         if (ImGui::MenuItem("Reset layout"))
         {
             m_showScanner = m_showResults = m_showHex = m_showWatch = m_showRegions = m_showModules = m_showLog = true;
             m_layoutInit = false;
             m_forceLayout = true;
+            m_start = false;
         }
         ImGui::EndMenu();
     }
@@ -2249,13 +2331,7 @@ void App::DrawMenuBar()
         ImGui::SeparatorText("Scripting");
         tool(m_showCppHook, kWinCppHook);
         tool(m_showScriptGui, kWinScriptGui);
-        if (ImGui::MenuItem(ICON_PACKAGE "  x90 master (projects)"))
-        {
-            // The project IDE: this same exe, in a window of its own.
-            wchar_t self[MAX_PATH * 2];
-            const DWORD n = GetModuleFileNameW(nullptr, self, (DWORD)std::size(self));
-            ShellExecuteW(nullptr, L"open", std::wstring(self, n).c_str(), L"--master", nullptr, SW_SHOWNORMAL);
-        }
+        if (ImGui::MenuItem(ICON_PACKAGE "  x90 master (projects)")) OpenMaster();
         ImGui::SetItemTooltip("An IDE for scripts too big for one tab: a folder of .cpp and .h files built\n"
                               "into one DLL (HOOKs, menu and all) that loads with any injector.");
         ImGui::SeparatorText("Game data");
@@ -2490,9 +2566,9 @@ void App::DrawStatusBar()
 // An exe's icon as a size x size texture (0 if it has none).
 static ImTextureID LoadExeIcon(const std::string& path, int size)
 {
-    HICON big = nullptr, small = nullptr;
-    if (ExtractIconExW(Utf8ToWide(path.c_str()).c_str(), 0, &big, &small, 1) == 0 || (!big && !small)) return 0;
-    HICON icon = size > 20 && big ? big : small ? small : big;
+    HICON icon = nullptr; // the one drawn for this size, where the exe has several
+    const std::wstring file = Utf8ToWide(path.c_str());
+    if (file.size() >= MAX_PATH || PrivateExtractIconsW(file.c_str(), 0, size, size, &icon, nullptr, 1, 0) != 1 || !icon) return 0;
     BITMAPINFO bi{};
     bi.bmiHeader = { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB };
     void* bits = nullptr;
@@ -2529,17 +2605,17 @@ static ImTextureID LoadExeIcon(const std::string& path, int size)
     }
     if (bmp) DeleteObject(bmp);
     DeleteDC(dc);
-    if (big) DestroyIcon(big);
-    if (small) DestroyIcon(small);
+    DestroyIcon(icon);
     return tex;
 }
 
-// 32 pixels: scaled down where it is drawn, and enough for a 20-unit icon on a 175% monitor.
-ImTextureID App::ProcIcon(const std::string& path)
+// 32 pixels: scaled down where it is drawn, and enough for a 20-unit icon on a 175% monitor. Large: 48, for a 30-unit one.
+ImTextureID App::ProcIcon(const std::string& path, bool large)
 {
     if (path.empty()) return 0;
-    const auto it = m_procIcons.find(path);
-    return it != m_procIcons.end() ? it->second : (m_procIcons[path] = LoadExeIcon(path, 32));
+    const std::string key = large ? path + "|" : path;
+    const auto it = m_procIcons.find(key);
+    return it != m_procIcons.end() ? it->second : (m_procIcons[key] = LoadExeIcon(path, large ? 48 : 32));
 }
 
 void App::DrawProcessPicker()
@@ -2834,6 +2910,9 @@ void App::DrawScanner()
     ImGui::PopStyleVar();
     ImGui::EndDisabled(); // !attached || busy
 
+    // Runs to the new count on a log scale, so every digit moves. Called every frame, to start from 0 on a First Scan.
+    const float countLog = log10f(1.f + (hasResults ? (float)m_scanner.State().Count() : 0.f));
+    const float countNow = Glass::Animate("##count", countLog, 15.f, 0.002f);
     if (busy)
     {
         char overlay[64];
@@ -2851,11 +2930,14 @@ void App::DrawScanner()
         const float rowY = ImGui::GetCursorPosY();
         ImGui::PushFont(title);
         const float big = baseline();
-        ImGui::TextColored(kColAccent, "%s", PtrCount((double)st.Count()).c_str());
+        const std::string countText = PtrCount((double)st.Count());
+        const float wordsX = ImGui::GetCursorPosX() + ImGui::CalcTextSize(countText.c_str()).x + Px(6);
+        ImGui::TextColored(kColAccent, "%s", PtrCount(countNow == countLog ? (double)st.Count() : (double)(powf(10.f, countNow) - 1.f)).c_str());
+        const float bigH = ImGui::GetItemRectSize().y;
         ImGui::PopFont();
         const float textY = rowY + IM_ROUND(big - baseline());
         ImGui::SameLine(0, Px(6));
-        ImGui::SetCursorPosY(textY);
+        ImGui::SetCursorPos(ImVec2(ImMax(wordsX, ImGui::GetCursorPosX()), textY));
         ImGui::TextUnformatted(st.Count() == 1 ? "address found" : "addresses found");
         char info[96];
         snprintf(info, sizeof(info), "scan #%llu, %s, %.0f ms", (unsigned long long)st.scanNumber,
@@ -2863,6 +2945,36 @@ void App::DrawScanner()
         ImGui::SameLine(0, Px(10));
         ImGui::SetCursorPosY(textY);
         ImGui::TextDisabled("%s", info);
+
+        // What each scan left, as bars (log scale: a First Scan has millions, the last a handful).
+        const int bars = (int)ImMin<size_t>(m_scanCounts.size(), 12), first = (int)m_scanCounts.size() - bars;
+        const float barW = IM_ROUND(Px(5)), barGap = ImMax(2.f, IM_ROUND(Px(2))), barsW = (float)bars * (barW + barGap) - barGap;
+        const float barsX = ImGui::GetContentRegionMax().x - barsW;
+        ImGui::SameLine(0, Px(14));
+        if (bars > 1 && ImGui::GetCursorPosX() <= barsX)
+        {
+            ImGui::SetCursorPos(ImVec2(barsX, rowY));
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(barsW, bigH));
+            float top = 1.f;
+            for (int i = 0; i < bars; i++) top = ImMax(top, log10f(1.f + (float)m_scanCounts[first + i]));
+            std::string tip = "Addresses left after each scan";
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            for (int i = 0; i < bars; i++)
+            {
+                const uint64_t c = m_scanCounts[first + i];
+                char id[24];
+                snprintf(id, sizeof(id), "##bar%d", first + i);
+                const float h = ImMax(IM_ROUND(Px(2)), IM_ROUND(bigH * Glass::Animate(id, log10f(1.f + (float)c) / top, 14.f)));
+                const float x = p.x + (float)i * (barW + barGap);
+                const ImVec4& a = Glass::kAccent;
+                dl->AddRectFilled(ImVec2(x, p.y + bigH - h), ImVec2(x + barW, p.y + bigH), ImGui::GetColorU32(ImVec4(a.x, a.y, a.z, i == bars - 1 ? 1.f : 0.38f)),
+                                  ImMin(Px(2), h * 0.5f), ImDrawFlags_RoundCornersTop);
+                tip += "\n#" + std::to_string(first + i + 1) + "   " + PtrCount((double)c);
+            }
+            ImGui::SetItemTooltip("%s", tip.c_str());
+        }
+        else ImGui::NewLine();
     }
     if (!m_scanError.empty()) ErrorText("%s", m_scanError.c_str());
 
@@ -3024,6 +3136,7 @@ void App::DrawResults()
         ImGuiListClipper clipper;
         clipper.Begin((int)std::min<size_t>(count, INT_MAX));
         std::vector<uint8_t> cur(std::max<size_t>(vs, 8));
+        std::erase_if(m_resLive, [](const auto& e) { return e.second.frame < ImGui::GetFrameCount() - 1; });
         while (clipper.Step())
         {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
@@ -3087,6 +3200,9 @@ void App::DrawResults()
                 if (ok)
                 {
                     bool changed = memcmp(cur.data(), prev, rvs) != 0;
+                    LiveValue& live = m_resLive[a];
+                    live.Update((uint64_t)rt << 32 | rvs, cur.data(), rvs);
+                    DrawLive(live);
                     std::string v = FormatValue(rt, cur.data(), rvs, false);
                     ImGui::TextColored(changed ? kColChanged : Syntax::TypeColor(rt), "%s", v.c_str());
                 }
@@ -3601,6 +3717,11 @@ void App::DrawAddressList()
             rowContext();
 
             ImGui::TableNextColumn();
+            if (readOk)
+            {
+                w.live.Update(w.address ^ (uint64_t)w.type << 56 ^ (uint64_t)sz << 48, buf.data(), sz);
+                DrawLive(w.live);
+            }
             if (m_mono) ImGui::PushFont(m_mono);
             std::string val = readOk ? FormatValue(w.type, buf.data(), sz, w.hex) : "??";
             // Named values show the name (the number when none matches); one click lists them.
@@ -7667,6 +7788,8 @@ void App::ShowDisasm(uint64_t address)
 void App::OpenWindow(bool& show, const char* window)
 {
     show = true;
+    if (m_start) m_startOpened = window;
+    m_start = false;
     ImGui::SetWindowFocus(window);
 }
 

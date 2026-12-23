@@ -460,6 +460,7 @@ void MasterApp::LoadPrefs()
         };
         Glass::SetAccent(value("Accent", 0));
         Glass::SetIconColors(value("IconColors", 1) != 0);
+        Glass::SetMotion(value("Motion", 1) != 0);
     }
     text.clear();
     if (!ReadTextFile(DataPath(L"master.ini"), text)) return;

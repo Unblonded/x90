@@ -368,8 +368,10 @@ void HexView::DrawBytes(Process& proc)
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float cw = ImGui::CalcTextSize("F").x;
     const float lh = ImGui::GetTextLineHeightWithSpacing();
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 ruler = ImGui::GetCursorScreenPos(); // the column offsets, above the rows
+    const float rulerH = floorf(lh + Px(3));
+    const ImVec2 origin(ruler.x, ruler.y + rulerH);
+    const ImVec2 avail(ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y - rulerH);
     const int bpr = m_bytesPerRow;
     const int rows = std::max(1, (int)(avail.y / lh));
     const int digits = proc.Is64() ? 16 : 8;
@@ -399,6 +401,7 @@ void HexView::DrawBytes(Process& proc)
     auto byteX = [&](int i) { return hexX + i * 3 * cw + (i / 8) * cw; };
     const float asciiX = byteX(bpr) + cw * 1.5f;
 
+    ImGui::SetCursorScreenPos(origin);
     ImGui::InvisibleButton("##hexarea", ImVec2(std::max(avail.x, 1.f), std::max(avail.y, 1.f)),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
     bool hovered = ImGui::IsItemHovered();
@@ -482,6 +485,21 @@ void HexView::DrawBytes(Process& proc)
     uint64_t selA = SelMin(), selB = SelMax();
     const ImU32 selCol = ImGui::GetColorU32(ImVec4(Glass::kAccent.x, Glass::kAccent.y, Glass::kAccent.z, 0.26f));
     char buf[32];
+    uint64_t overAddr = 0; // the byte under the mouse: its row and column light up, and its twin in the other pane
+    bool overAscii = false;
+    const bool over = hovered && hitTest(io.MousePos, overAddr, overAscii);
+    {
+        const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled, 0.75f), lit = ImGui::GetColorU32(Glass::kAccentHi), mid = ImGui::GetColorU32(ImGuiCol_Text);
+        dl->AddText(ImVec2(addrX, ruler.y), dim, "Address");
+        dl->AddText(ImVec2(asciiX, ruler.y), dim, "Text");
+        for (int i = 0; i < bpr; i++)
+        {
+            snprintf(buf, sizeof(buf), "%02X", i);
+            const bool here = m_cursor >= m_top && m_cursor < m_top + size && (int)(m_cursor % bpr) == i;
+            dl->AddText(ImVec2(byteX(i), ruler.y), here ? lit : over && (int)(overAddr % bpr) == i ? mid : dim, buf);
+        }
+        dl->AddLine(ImVec2(ruler.x, origin.y - Px(2)), ImVec2(ruler.x + avail.x, origin.y - Px(2)), ImGui::GetColorU32(ImGuiCol_Separator));
+    }
     for (int r = 0; r < rows; r++)
     {
         float y = origin.y + r * lh;
@@ -491,7 +509,15 @@ void HexView::DrawBytes(Process& proc)
         bool marked = false; // a bookmark in this row: a bar in the margin and a brighter address
         for (uint64_t b : m_bookmarkAddr) marked |= b && b >= rowAddr && b < rowAddr + bpr;
         if (marked) dl->AddRectFilled(ImVec2(origin.x, y + 2), ImVec2(origin.x + 3, y + lh - 2), kColBookmark, 1.5f);
-        dl->AddText(ImVec2(addrX, y), marked ? kColBookmark : kColAddr, buf);
+        const bool cursorRow = m_cursor >= rowAddr && m_cursor < rowAddr + bpr, overRow = over && overAddr >= rowAddr && overAddr < rowAddr + bpr;
+        dl->AddText(ImVec2(addrX, y), marked ? kColBookmark : cursorRow ? ImGui::GetColorU32(Glass::kAccentHi) : overRow ? ImGui::GetColorU32(ImGuiCol_Text) : kColAddr, buf);
+        if (overRow)
+        {
+            const int i = (int)(overAddr - rowAddr);
+            const ImU32 wash = IM_COL32(255, 255, 255, 22);
+            dl->AddRectFilled(ImVec2(byteX(i) - cw * 0.4f, y), ImVec2(byteX(i) + cw * 2.4f, y + lh), wash, Px(3));
+            dl->AddRectFilled(ImVec2(asciiX + i * cw, y), ImVec2(asciiX + (i + 1) * cw, y + lh), wash, Px(2));
+        }
 
         for (int i = 0; i < bpr; i++)
         {

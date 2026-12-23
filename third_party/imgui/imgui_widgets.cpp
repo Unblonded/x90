@@ -746,7 +746,9 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     bool pressed = ButtonBehavior(bb, id, &hovered, &held, flags);
 
     // Render
-    const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+    ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+    if (GImGuiLook.On && !(held && hovered)) // x90
+        col = GetColorU32(ImLerp(style.Colors[ImGuiCol_Button], style.Colors[ImGuiCol_ButtonHovered], LookAnim(id, hovered ? 1.0f : 0.0f, hovered ? 26.0f : 13.0f, true)));
     RenderNavCursor(bb, id);
     RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
 
@@ -1227,12 +1229,15 @@ bool ImGui::Checkbox(const char* label, bool* v)
         {
             // x90: ticked = the whole box in the accent colour, with a dark tick
             const float rounding = ImMin(style.FrameRounding, square_sz * 0.28f);
-            if (!*v) // an empty box is dark on dark: the outline is what shows it
+            const float on = LookAnim(id, (*v || mixed_value) ? 1.0f : 0.0f, 20.0f, false);
+            if (on < 1.0f) // an empty box is dark on dark: the outline is what shows it
                 window->DrawList->AddRect(check_bb.Min, check_bb.Max, hovered ? GetColorU32(ImGuiCol_CheckMark, 0.75f) : GetColorU32(ImGuiCol_Text, 0.26f), rounding);
-            if (*v || mixed_value)
+            if (on > 0.0f)
             {
-                window->DrawList->AddRectFilled(check_bb.Min, check_bb.Max, check_col, rounding);
-                check_col = GetColorU32(GImGuiLook.Ink);
+                const ImVec2 mid = check_bb.GetCenter();
+                const float half = square_sz * 0.5f * (0.45f + 0.55f * on);
+                window->DrawList->AddRectFilled(mid - ImVec2(half, half), mid + ImVec2(half, half), GetColorU32(ImGuiCol_CheckMark, on), rounding);
+                check_col = GetColorU32(GImGuiLook.Ink, on);
             }
         }
         if (mixed_value)
@@ -7168,10 +7173,13 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
     if (is_visible)
     {
         const bool highlighted = hovered || (flags & ImGuiSelectableFlags_Highlight);
-        if (highlighted || selected)
+        const float glow = GImGuiLook.On ? LookAnim(id, highlighted ? 1.0f : 0.0f, highlighted ? 34.0f : 13.0f, true) : 0.0f; // x90: the highlight trails off behind the mouse
+        if (highlighted || selected || glow > 0.0f)
         {
             // Between 1.91.0 and 1.91.4 we made selected Selectable use an arbitrary lerp between _Header and _HeaderHovered. Removed that now. (#8106)
             ImU32 col = GetColorU32((held && highlighted) ? ImGuiCol_HeaderActive : highlighted ? ImGuiCol_HeaderHovered : ImGuiCol_Header);
+            if (GImGuiLook.On && !(held && highlighted))
+                col = selected ? GetColorU32(ImLerp(style.Colors[ImGuiCol_Header], style.Colors[ImGuiCol_HeaderHovered], glow)) : GetColorU32(ImGuiCol_HeaderHovered, glow);
             RenderFrame(bb.Min, bb.Max, col, false, (GImGuiLook.On && !span_all_columns) ? style.FrameRounding : 0.0f);
             if (GImGuiLook.On && span_all_columns && selected) // x90: a selected table row gets a bar in the accent colour
                 window->DrawList->AddRectFilled(bb.Min, ImVec2(bb.Min.x + ImMax(2.0f, IM_ROUND(g.FontSize * 0.14f)), bb.Max.y), GetColorU32(ImGuiCol_CheckMark));
@@ -9710,6 +9718,20 @@ static void ImGui::TabBarLayout(ImGuiTabBar* tab_bar)
     tab_bar->ScrollingRectMinX = tab_bar->BarRect.Min.x + sections[0].Width + sections[0].Spacing;
     tab_bar->ScrollingRectMaxX = tab_bar->BarRect.Max.x - sections[2].Width - sections[1].Spacing;
 
+    if (GImGuiLook.On) // x90: one pill that slides to the open tab, its front edge ahead of its back edge
+        if (const ImGuiTabItem* tab = TabBarFindTabByID(tab_bar, tab_bar->VisibleTabId))
+        {
+            const float x0 = tab->Offset - ((tab->Flags & ImGuiTabItemFlags_SectionMask_) == 0 ? tab_bar->ScrollingAnim : 0.0f), x1 = x0 + tab->Width;
+            const ImGuiID id0 = ImHashStr("##pill0", 0, tab_bar->ID), id1 = ImHashStr("##pill1", 0, tab_bar->ID), id2 = ImHashStr("##pill2", 0, tab_bar->ID);
+            static ImGuiStorage last_x; // where each bar's pill was: tells which way it is going
+            const bool left = x0 < last_x.GetFloat(tab_bar->ID, x0);
+            const float a = LookAnim(id0, x0, left ? 30.0f : 19.0f, false, 0.4f), b = LookAnim(id1, x1, left ? 19.0f : 30.0f, false, 0.4f);
+            last_x.SetFloat(tab_bar->ID, a);
+            const float lit = LookAnim(id2, (tab_bar->Flags & ImGuiTabBarFlags_IsFocused) ? 1.0f : 0.0f, 14.0f, false);
+            const ImRect bb(tab_bar->BarRect.Min.x + IM_ROUND(a), tab_bar->BarRect.Min.y, tab_bar->BarRect.Min.x + IM_ROUND(b), tab_bar->BarRect.Max.y);
+            TabItemBackground(g.CurrentWindow->DrawList, bb, 0, GetColorU32(ImLerp(g.Style.Colors[ImGuiCol_TabDimmedSelected], g.Style.Colors[ImGuiCol_TabSelected], lit)));
+        }
+
     // Actual layout in host window (we don't do it in BeginTabBar() so as not to waste an extra frame)
     ImGuiWindow* window = g.CurrentWindow;
     window->DC.CursorPos = tab_bar->BarRect.Min;
@@ -10403,7 +10425,10 @@ bool    ImGui::TabItemEx(ImGuiTabBar* tab_bar, const char* label, bool* p_open, 
     {
         ImDrawList* display_draw_list = window->DrawList;
         const ImU32 tab_col = GetColorU32((held || hovered) ? ImGuiCol_TabHovered : tab_contents_visible ? (tab_bar_focused ? ImGuiCol_TabSelected : ImGuiCol_TabDimmedSelected) : (tab_bar_focused ? ImGuiCol_Tab : ImGuiCol_TabDimmed));
-        TabItemBackground(display_draw_list, bb, flags, tab_col);
+        if (!GImGuiLook.On)
+            TabItemBackground(display_draw_list, bb, flags, tab_col);
+        else if (!tab_contents_visible || is_tab_button) // x90: TabBarLayout drew the open tab's pill
+            TabItemBackground(display_draw_list, bb, flags, GetColorU32(ImGuiCol_TabHovered, LookAnim(id, (held || hovered) ? 1.0f : 0.0f, 16.0f, true)));
         if (!GImGuiLook.On && tab_contents_visible && (tab_bar->Flags & ImGuiTabBarFlags_DrawSelectedOverline) && style.TabBarOverlineSize > 0.0f)
         {
             // Might be moved to TabItemBackground() ?
