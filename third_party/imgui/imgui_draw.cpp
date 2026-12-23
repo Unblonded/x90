@@ -4287,6 +4287,8 @@ void ImFont::RenderText(ImDrawList* draw_list, float size, const ImVec2& pos, Im
 
                 // Support for untinted glyphs
                 ImU32 glyph_col = glyph->Colored ? col_untinted : col;
+                if (c >= 0xE000 && c <= 0xF8FF && GImGuiLook.IconTint) // x90: icons mixed into text get their own colour
+                    glyph_col = GImGuiLook.IconTint(c, col);
 
                 // We are NOT calling PrimRectUV() here because non-inlined causes too much overhead in a debug builds. Inlined here:
                 {
@@ -4336,6 +4338,25 @@ void ImGui::RenderArrow(ImDrawList* draw_list, ImVec2 pos, ImU32 col, ImGuiDir d
     const float h = draw_list->_Data->FontSize * 1.00f;
     float r = h * 0.40f * scale;
     ImVec2 center = pos + ImVec2(h * 0.50f, h * 0.50f * scale);
+
+    if (GImGuiLook.On) // x90: a thin chevron instead of the solid triangle
+    {
+        const float s = IM_ROUND(h * 0.25f * ImMax(scale, 0.8f)), d = s * 0.5f;
+        center = ImVec2(IM_TRUNC(center.x) + 0.5f, IM_TRUNC(center.y) + 0.5f);
+        ImVec2 p0, p1, p2;
+        switch (dir)
+        {
+        case ImGuiDir_Up:    p0 = ImVec2(-s, d);  p1 = ImVec2(0, -d); p2 = ImVec2(s, d);  break;
+        case ImGuiDir_Down:  p0 = ImVec2(-s, -d); p1 = ImVec2(0, d);  p2 = ImVec2(s, -d); break;
+        case ImGuiDir_Left:  p0 = ImVec2(d, -s);  p1 = ImVec2(-d, 0); p2 = ImVec2(d, s);  break;
+        default:             p0 = ImVec2(-d, -s); p1 = ImVec2(d, 0);  p2 = ImVec2(-d, s); break;
+        }
+        draw_list->PathLineTo(center + p0);
+        draw_list->PathLineTo(center + p1);
+        draw_list->PathLineTo(center + p2);
+        draw_list->PathStroke(col, 0, ImMax(1.5f, h * 0.095f));
+        return;
+    }
 
     ImVec2 a, b, c;
     switch (dir)

@@ -18,14 +18,14 @@
 
 namespace
 {
-const ImU32 kColAddr = IM_COL32(128, 128, 132, 255);
-const ImU32 kColByte = IM_COL32(222, 222, 222, 255);
-const ImU32 kColZero = IM_COL32(98, 98, 102, 255);
-const ImU32 kColInvalid = IM_COL32(70, 70, 72, 255);
-const ImU32 kColAscii = IM_COL32(176, 176, 180, 255);
-const ImU32 kColChanged = IM_COL32(232, 160, 150, 255);
-const ImU32 kColSel = IM_COL32(255, 255, 255, 42);
-const ImU32 kColCursor = IM_COL32(240, 240, 240, 255);
+const ImU32 kColAddr = IM_COL32(124, 132, 150, 255);
+// Bytes by what they look like, so text, padding and data stand apart at a glance.
+const ImU32 kColByte = IM_COL32(226, 229, 236, 255);
+const ImU32 kColZero = IM_COL32(82, 88, 102, 255);
+const ImU32 kColPrintable = IM_COL32(132, 200, 190, 255);
+const ImU32 kColFF = IM_COL32(228, 164, 112, 255);
+const ImU32 kColInvalid = IM_COL32(62, 66, 76, 255);
+const ImU32 kColChanged = IM_COL32(255, 130, 110, 255);
 const ImU32 kColRowAlt = IM_COL32(255, 255, 255, 8);
 const ImU32 kColBookmark = IM_COL32(236, 200, 120, 255);
 ImU32 LerpCol(ImU32 a, ImU32 b, float t)
@@ -228,7 +228,7 @@ void HexView::DrawToolbar(Process& proc)
     };
     if (!m_addrError.empty())
     {
-        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", fitted(m_addrError).c_str());
+        ImGui::TextColored(ImVec4(0.97f, 0.49f, 0.48f, 1), "%s", fitted(m_addrError).c_str());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", m_addrError.c_str());
     }
     else
@@ -480,6 +480,7 @@ void HexView::DrawBytes(Process& proc)
 
     // Render
     uint64_t selA = SelMin(), selB = SelMax();
+    const ImU32 selCol = ImGui::GetColorU32(ImVec4(Glass::kAccent.x, Glass::kAccent.y, Glass::kAccent.z, 0.26f));
     char buf[32];
     for (int r = 0; r < rows; r++)
     {
@@ -501,8 +502,8 @@ void HexView::DrawBytes(Process& proc)
             bool sel = a >= selA && a <= selB;
             if (sel)
             {
-                dl->AddRectFilled(ImVec2(bx - cw * 0.25f, y), ImVec2(bx + cw * 2.25f, y + lh), kColSel);
-                dl->AddRectFilled(ImVec2(ax, y), ImVec2(ax + cw, y + lh), kColSel);
+                dl->AddRectFilled(ImVec2(bx - cw * 0.25f, y), ImVec2(bx + cw * 2.25f, y + lh), selCol);
+                dl->AddRectFilled(ImVec2(ax, y), ImVec2(ax + cw, y + lh), selCol);
             }
             if (!m_valid[idx])
             {
@@ -512,23 +513,25 @@ void HexView::DrawBytes(Process& proc)
             }
             uint8_t v = m_data[idx];
             float age = now - m_changeTime[idx];
-            ImU32 col = v == 0 ? kColZero : kColByte;
+            const bool printable = v >= 32 && v < 127;
+            ImU32 col = v == 0 ? kColZero : v == 0xFF ? kColFF : printable ? kColPrintable : kColByte;
             const float fade = m_changeFadeMs / 1000.f;
             if (age < fade) col = LerpCol(kColChanged, col, age / fade);
             snprintf(buf, sizeof(buf), "%02X", v);
             dl->AddText(ImVec2(bx, y), col, buf);
-            char c = (v >= 32 && v < 127) ? (char)v : '.';
+            char c = printable ? (char)v : '.';
             buf[0] = c;
             buf[1] = 0;
-            dl->AddText(ImVec2(ax, y), age < fade ? col : (c == '.' ? kColZero : kColAscii), buf);
+            dl->AddText(ImVec2(ax, y), age < fade || v == '.' ? col : (c == '.' ? kColZero : kColPrintable), buf);
         }
 
         if (m_cursor >= rowAddr && m_cursor < rowAddr + bpr)
         {
             int i = (int)(m_cursor - rowAddr);
             float bx = byteX(i), ax = asciiX + i * cw;
-            ImU32 hexCol = m_asciiFocus ? IM_COL32(240, 240, 240, 90) : kColCursor;
-            ImU32 ascCol = m_asciiFocus ? kColCursor : IM_COL32(240, 240, 240, 90);
+            const ImVec4 mark = Glass::kAccentHi;
+            const ImU32 lit = ImGui::GetColorU32(mark), faint = ImGui::GetColorU32(ImVec4(mark.x, mark.y, mark.z, 0.4f));
+            const ImU32 hexCol = m_asciiFocus ? faint : lit, ascCol = m_asciiFocus ? lit : faint;
             if (!m_asciiFocus && m_nibble == 1)
                 dl->AddRect(ImVec2(bx + cw - 1, y), ImVec2(bx + 2 * cw + 1, y + lh), hexCol);
             else
@@ -953,7 +956,7 @@ void HexView::DrawDisasm(Process& proc)
                 dl->AddTriangleFilled(ImVec2(cx - rad, cy - rad), ImVec2(cx - rad, cy + rad), ImVec2(cx + rad, cy), IM_COL32(245, 205, 80, 255));
             if (marked)
                 dl->AddRectFilled(ImVec2(p.x - 6, p.y + 1), ImVec2(p.x - 3, ImGui::GetItemRectMax().y - 1), kColBookmark, 1.5f);
-            p.x += gutter;
+            p.x += gutter + floorf(ImGui::GetFontSize() * 0.35f); // clear of the picked row's accent bar
             dl->AddText(p, marked ? kColBookmark : kColAddr, head);
             p.x += ImGui::CalcTextSize(head).x;
             dl->AddText(p, IM_COL32(150, 150, 154, 255), hexText.c_str());

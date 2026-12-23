@@ -501,7 +501,8 @@ bool    ImGui::BeginTableEx(const char* name, ImGuiID id, int columns_count, ImG
     // - PadOuter           | Pad ..Content..... Pad .....Content.. Pad |
     // - PadInner           ........Content.. Pad | Pad ..Content........
     // - PadOuter+PadInner  | Pad ..Content.. Pad | Pad ..Content.. Pad |
-    const bool pad_outer_x = (flags & ImGuiTableFlags_NoPadOuterX) ? false : (flags & ImGuiTableFlags_PadOuterX) ? true : (flags & ImGuiTableFlags_BordersOuterV) != 0;
+    const bool pad_outer_x = (flags & ImGuiTableFlags_NoPadOuterX) ? false : ((flags & ImGuiTableFlags_PadOuterX) || (GImGuiLook.On && (flags & ImGuiTableFlags_RowBg))) ? true : // x90: text keeps clear of the row stripes' edge
+        (flags & ImGuiTableFlags_BordersOuterV) != 0;
     const bool pad_inner_x = (flags & ImGuiTableFlags_NoPadInnerX) ? false : true;
     const float inner_spacing_for_border = (flags & ImGuiTableFlags_BordersInnerV) ? TABLE_BORDER_SIZE : 0.0f;
     const float inner_spacing_explicit = (pad_inner_x && (flags & ImGuiTableFlags_BordersInnerV) == 0) ? g.Style.CellPadding.x : 0.0f;
@@ -3215,6 +3216,9 @@ void ImGui::TableHeader(const char* label)
                         table->ReorderColumnDir = +1;
     }
 
+    if (GImGuiLook.On) // x90: labels step back behind the data
+        PushStyleColor(ImGuiCol_Text, ImLerp(GetStyleColorVec4(ImGuiCol_TextDisabled), GetStyleColorVec4(ImGuiCol_Text), hovered ? 0.8f : 0.2f));
+
     // Sort order arrow
     const float ellipsis_max = ImMax(cell_r.Max.x - w_arrow - w_sort_text, label_pos.x);
     if ((table->Flags & ImGuiTableFlags_Sortable) && !(column->Flags & ImGuiTableColumnFlags_NoSort))
@@ -3245,6 +3249,8 @@ void ImGui::TableHeader(const char* label)
     // be merged into a single draw call.
     //window->DrawList->AddCircleFilled(ImVec2(ellipsis_max, label_pos.y), 40, IM_COL32_WHITE);
     RenderTextEllipsis(window->DrawList, label_pos, ImVec2(ellipsis_max, label_pos.y + label_height + g.Style.FramePadding.y), ellipsis_max, ellipsis_max, label, label_end, &label_size);
+    if (GImGuiLook.On)
+        PopStyleColor();
 
     const bool text_clipped = label_size.x > (ellipsis_max - label_pos.x);
     if (text_clipped && hovered && g.ActiveId == 0)

@@ -134,7 +134,7 @@ void App::SampleGraphs()
 
 void App::DrawGraph()
 {
-    if (!Glass::BeginPanel(kWinGraph, &m_showGraph, ImVec2(Px(720), Px(420)))) return;
+    if (!Glass::BeginPanel(kWinGraph, &m_showGraph, ImVec2(Px(880), Px(440)))) return;
 
     // --- Controls (one row) ---
     if (ImGui::Button(m_graphPaused ? ICON_PLAY "  Resume" : ICON_PAUSE "  Pause")) m_graphPaused = !m_graphPaused;
@@ -169,8 +169,8 @@ void App::DrawGraph()
     if (m_graphs.empty())
     {
         Glass::EmptyState(ICON_PULSE, "Nothing plotted",
-                          "Right-click a value in the Address List, Scan Results, Memory View or a structure and\n"
-                          "choose Graph this value - or type an address above. Up to 8 values share one axis.", nullptr);
+                          "Right-click a value anywhere in x90 and choose Graph this value, or type an address above. "
+                          "Up to 8 values share one axis.", nullptr);
         ImGui::End();
         return;
     }

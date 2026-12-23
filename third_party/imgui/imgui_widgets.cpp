@@ -1181,7 +1181,7 @@ bool ImGui::Checkbox(const char* label, bool* v)
     const ImGuiID id = window->GetID(label);
     const ImVec2 label_size = CalcTextSize(label, NULL, true);
 
-    const float square_sz = GetFrameHeight();
+    const float square_sz = GImGuiLook.On ? IM_ROUND(GetFrameHeight() * 0.74f) : GetFrameHeight(); // x90: a box smaller than the row
     const ImVec2 pos = window->DC.CursorPos;
     const ImRect total_bb(pos, pos + ImVec2(square_sz + (label_size.x > 0.0f ? style.ItemInnerSpacing.x + label_size.x : 0.0f), label_size.y + style.FramePadding.y * 2.0f));
     ItemSize(total_bb, style.FramePadding.y);
@@ -1215,13 +1215,26 @@ bool ImGui::Checkbox(const char* label, bool* v)
         MarkItemEdited(id);
     }
 
-    const ImRect check_bb(pos, pos + ImVec2(square_sz, square_sz));
+    const ImVec2 check_pos = pos + ImVec2(0.0f, IM_TRUNC((total_bb.GetHeight() - square_sz) * 0.5f));
+    const ImRect check_bb(check_pos, check_pos + ImVec2(square_sz, square_sz));
     const bool mixed_value = (g.LastItemData.ItemFlags & ImGuiItemFlags_MixedValue) != 0;
     if (is_visible)
     {
         RenderNavCursor(total_bb, id);
-        RenderFrame(check_bb.Min, check_bb.Max, GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), true, style.FrameRounding);
+        RenderFrame(check_bb.Min, check_bb.Max, GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), true, GImGuiLook.On ? ImMin(style.FrameRounding, square_sz * 0.28f) : style.FrameRounding);
         ImU32 check_col = GetColorU32(ImGuiCol_CheckMark);
+        if (GImGuiLook.On)
+        {
+            // x90: ticked = the whole box in the accent colour, with a dark tick
+            const float rounding = ImMin(style.FrameRounding, square_sz * 0.28f);
+            if (!*v) // an empty box is dark on dark: the outline is what shows it
+                window->DrawList->AddRect(check_bb.Min, check_bb.Max, hovered ? GetColorU32(ImGuiCol_CheckMark, 0.75f) : GetColorU32(ImGuiCol_Text, 0.26f), rounding);
+            if (*v || mixed_value)
+            {
+                window->DrawList->AddRectFilled(check_bb.Min, check_bb.Max, check_col, rounding);
+                check_col = GetColorU32(GImGuiLook.Ink);
+            }
+        }
         if (mixed_value)
         {
             // Undocumented tristate/mixed/indeterminate checkbox (#2644)
@@ -1235,7 +1248,7 @@ bool ImGui::Checkbox(const char* label, bool* v)
             RenderCheckMark(window->DrawList, check_bb.Min + ImVec2(pad, pad), check_col, square_sz - pad * 2.0f);
         }
     }
-    const ImVec2 label_pos = ImVec2(check_bb.Max.x + style.ItemInnerSpacing.x, check_bb.Min.y + style.FramePadding.y);
+    const ImVec2 label_pos = ImVec2(check_bb.Max.x + style.ItemInnerSpacing.x, pos.y + style.FramePadding.y);
     if (g.LogEnabled)
         LogRenderedText(&label_pos, mixed_value ? "[~]" : *v ? "[x]" : "[ ]");
     if (is_visible && label_size.x > 0.0f)
@@ -1303,9 +1316,10 @@ bool ImGui::RadioButton(const char* label, bool active)
     const ImGuiID id = window->GetID(label);
     const ImVec2 label_size = CalcTextSize(label, NULL, true);
 
-    const float square_sz = GetFrameHeight();
+    const float square_sz = GImGuiLook.On ? IM_ROUND(GetFrameHeight() * 0.74f) : GetFrameHeight(); // x90
     const ImVec2 pos = window->DC.CursorPos;
-    const ImRect check_bb(pos, pos + ImVec2(square_sz, square_sz));
+    const ImVec2 check_pos = pos + ImVec2(0.0f, IM_TRUNC((label_size.y + style.FramePadding.y * 2.0f - square_sz) * 0.5f));
+    const ImRect check_bb(check_pos, check_pos + ImVec2(square_sz, square_sz));
     const ImRect total_bb(pos, pos + ImVec2(square_sz + (label_size.x > 0.0f ? style.ItemInnerSpacing.x + label_size.x : 0.0f), label_size.y + style.FramePadding.y * 2.0f));
     ItemSize(total_bb, style.FramePadding.y);
     if (!ItemAdd(total_bb, id))
@@ -1324,7 +1338,12 @@ bool ImGui::RadioButton(const char* label, bool active)
     RenderNavCursor(total_bb, id);
     const int num_segment = window->DrawList->_CalcCircleAutoSegmentCount(radius);
     window->DrawList->AddCircleFilled(center, radius, GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), num_segment);
-    if (active)
+    if (active && GImGuiLook.On)
+    {
+        window->DrawList->AddCircleFilled(center, radius, GetColorU32(ImGuiCol_CheckMark), num_segment);
+        window->DrawList->AddCircleFilled(center, radius * 0.40f, GetColorU32(GImGuiLook.Ink));
+    }
+    else if (active)
     {
         const float pad = ImMax(1.0f, IM_TRUNC(square_sz / 6.0f));
         window->DrawList->AddCircleFilled(center, radius - pad, GetColorU32(ImGuiCol_CheckMark));
@@ -1336,7 +1355,7 @@ bool ImGui::RadioButton(const char* label, bool active)
         window->DrawList->AddCircle(center, radius, GetColorU32(ImGuiCol_Border), num_segment, style.FrameBorderSize);
     }
 
-    ImVec2 label_pos = ImVec2(check_bb.Max.x + style.ItemInnerSpacing.x, check_bb.Min.y + style.FramePadding.y);
+    ImVec2 label_pos = ImVec2(check_bb.Max.x + style.ItemInnerSpacing.x, pos.y + style.FramePadding.y);
     if (g.LogEnabled)
         LogRenderedText(&label_pos, active ? "(x)" : "( )");
     if (label_size.x > 0.0f)
@@ -1775,6 +1794,19 @@ bool ImGui::SplitterBehavior(const ImRect& bb, ImGuiID id, ImGuiAxis axis, float
     if (bg_col & IM_COL32_A_MASK)
         window->DrawList->AddRectFilled(bb_render.Min, bb_render.Max, bg_col, 0.0f);
     const ImU32 col = GetColorU32(held ? ImGuiCol_SeparatorActive : (hovered && g.HoveredIdTimer >= hover_visibility_delay) ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator);
+    if (GImGuiLook.On)
+    {
+        // x90: an empty gap between cards; a thin line down its middle while it is hovered or dragged
+        if (held || (hovered && g.HoveredIdTimer >= hover_visibility_delay))
+        {
+            const ImGuiAxis across = axis;
+            const float mid = IM_TRUNC((bb_render.Min[across] + bb_render.Max[across]) * 0.5f), half = ImMax(1.0f, IM_ROUND(g.FontSize * 0.07f));
+            bb_render.Min[across] = mid - half;
+            bb_render.Max[across] = mid + half;
+            window->DrawList->AddRectFilled(bb_render.Min, bb_render.Max, col, half);
+        }
+        return held;
+    }
     window->DrawList->AddRectFilled(bb_render.Min, bb_render.Max, col, 0.0f);
 
     return held;
@@ -1894,11 +1926,12 @@ bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboF
     const float value_x2 = ImMax(bb.Min.x, bb.Max.x - arrow_size);
     RenderNavCursor(bb, id);
     if (!(flags & ImGuiComboFlags_NoPreview))
-        window->DrawList->AddRectFilled(bb.Min, ImVec2(value_x2, bb.Max.y), frame_col, style.FrameRounding, (flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
+        window->DrawList->AddRectFilled(bb.Min, ImVec2(GImGuiLook.On ? bb.Max.x : value_x2, bb.Max.y), frame_col, style.FrameRounding, ((flags & ImGuiComboFlags_NoArrowButton) || GImGuiLook.On) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
     if (!(flags & ImGuiComboFlags_NoArrowButton))
     {
         ImU32 bg_col = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
-        ImU32 text_col = GetColorU32(ImGuiCol_Text);
+        ImU32 text_col = GetColorU32((GImGuiLook.On && !popup_open && !hovered) ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+        if (!GImGuiLook.On) // x90: one flat box, the chevron sits in it
         window->DrawList->AddRectFilled(ImVec2(value_x2, bb.Min.y), bb.Max, bg_col, style.FrameRounding, (w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersRight);
         if (value_x2 + arrow_size - style.FramePadding.x <= bb.Max.x)
             RenderArrow(window->DrawList, ImVec2(value_x2 + style.FramePadding.y, bb.Min.y + style.FramePadding.y), text_col, ImGuiDir_Down, 1.0f);
@@ -3295,12 +3328,21 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
         MarkItemEdited(id);
 
     // Render grab
-    if (grab_bb.Max.x > grab_bb.Min.x)
+    if (GImGuiLook.On && grab_bb.Max.x > grab_bb.Min.x) // x90: the track is filled up to the grab
+        window->DrawList->AddRectFilled(frame_bb.Min + ImVec2(1, 1), ImVec2(grab_bb.GetCenter().x, frame_bb.Max.y - 1), GetColorU32(ImGuiCol_SliderGrab, 0.28f), style.FrameRounding);
+    if (grab_bb.Max.x > grab_bb.Min.x && !GImGuiLook.On)
         window->DrawList->AddRectFilled(grab_bb.Min, grab_bb.Max, GetColorU32(g.ActiveId == id ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab), style.GrabRounding);
 
     // Display value using user-provided display format so user can add prefix/suffix/decorations to the value.
     char value_buf[64];
     const char* value_buf_end = value_buf + DataTypeFormatString(value_buf, IM_ARRAYSIZE(value_buf), data_type, p_data, format);
+    if (GImGuiLook.On && grab_bb.Max.x > grab_bb.Min.x) // x90: a slim handle, faded while it passes behind the value so that stays readable
+    {
+        const float half_w = ImMax(1.5f, g.FontSize * 0.13f), half_text = CalcTextSize(value_buf, value_buf_end).x * 0.5f + half_w + 2.0f;
+        const float grab_x = grab_bb.GetCenter().x;
+        const bool behind = ImFabs(grab_x - frame_bb.GetCenter().x) < half_text;
+        window->DrawList->AddRectFilled(ImVec2(grab_x - half_w, grab_bb.Min.y), ImVec2(grab_x + half_w, grab_bb.Max.y), GetColorU32(g.ActiveId == id ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab, behind ? 0.45f : 1.0f), half_w);
+    }
     if (g.LogEnabled)
         LogSetNextTextDecoration("{", "}");
     RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
@@ -5184,8 +5226,11 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
     // Render frame
     if (!is_multiline)
     {
-        RenderNavCursor(frame_bb, id);
+        if (!GImGuiLook.On || g.ActiveId != id)
+            RenderNavCursor(frame_bb, id);
         RenderFrame(frame_bb.Min, frame_bb.Max, GetColorU32(ImGuiCol_FrameBg), true, style.FrameRounding);
+        if (GImGuiLook.On && g.ActiveId == id) // x90: the box being typed in is outlined in the accent colour
+            window->DrawList->AddRect(frame_bb.Min, frame_bb.Max, GetColorU32(ImGuiCol_CheckMark, 0.9f), style.FrameRounding);
     }
 
     const ImVec4 clip_rect(frame_bb.Min.x, frame_bb.Min.y, frame_bb.Min.x + inner_size.x, frame_bb.Min.y + inner_size.y); // Not using frame_bb.Max because we have adjusted size
@@ -7127,7 +7172,9 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
         {
             // Between 1.91.0 and 1.91.4 we made selected Selectable use an arbitrary lerp between _Header and _HeaderHovered. Removed that now. (#8106)
             ImU32 col = GetColorU32((held && highlighted) ? ImGuiCol_HeaderActive : highlighted ? ImGuiCol_HeaderHovered : ImGuiCol_Header);
-            RenderFrame(bb.Min, bb.Max, col, false, 0.0f);
+            RenderFrame(bb.Min, bb.Max, col, false, (GImGuiLook.On && !span_all_columns) ? style.FrameRounding : 0.0f);
+            if (GImGuiLook.On && span_all_columns && selected) // x90: a selected table row gets a bar in the accent colour
+                window->DrawList->AddRectFilled(bb.Min, ImVec2(bb.Min.x + ImMax(2.0f, IM_ROUND(g.FontSize * 0.14f)), bb.Max.y), GetColorU32(ImGuiCol_CheckMark));
         }
         if (g.NavId == id)
         {
@@ -9304,7 +9351,7 @@ bool    ImGui::BeginTabBar(const char* str_id, ImGuiTabBarFlags flags)
 
     ImGuiID id = window->GetID(str_id);
     ImGuiTabBar* tab_bar = g.TabBars.GetOrAddByKey(id);
-    ImRect tab_bar_bb = ImRect(window->DC.CursorPos.x, window->DC.CursorPos.y, window->WorkRect.Max.x, window->DC.CursorPos.y + g.FontSize + g.Style.FramePadding.y * 2);
+    ImRect tab_bar_bb = ImRect(window->DC.CursorPos.x, window->DC.CursorPos.y, window->WorkRect.Max.x, window->DC.CursorPos.y + g.FontSize + g.Style.FramePadding.y * 2 + LookTitleExtra());
     tab_bar->ID = id;
     tab_bar->SeparatorMinX = tab_bar->BarRect.Min.x - IM_TRUNC(window->WindowPadding.x * 0.5f);
     tab_bar->SeparatorMaxX = tab_bar->BarRect.Max.x + IM_TRUNC(window->WindowPadding.x * 0.5f);
@@ -9357,6 +9404,7 @@ bool    ImGui::BeginTabBarEx(ImGuiTabBar* tab_bar, const ImRect& tab_bar_bb, ImG
     tab_bar->CurrTabsContentsHeight = 0.0f;
     tab_bar->ItemSpacingY = g.Style.ItemSpacing.y;
     tab_bar->FramePadding = g.Style.FramePadding;
+    tab_bar->FramePadding.y += LookTitleExtra() * 0.5f; // x90
     tab_bar->TabsActiveCount = 0;
     tab_bar->LastTabItemIdx = -1;
     tab_bar->BeginCount = 1;
@@ -9366,7 +9414,7 @@ bool    ImGui::BeginTabBarEx(ImGuiTabBar* tab_bar, const ImRect& tab_bar_bb, ImG
 
     // Draw separator
     // (it would be misleading to draw this in EndTabBar() suggesting that it may be drawn over tabs, as tab bar are appendable)
-    const ImU32 col = GetColorU32((flags & ImGuiTabBarFlags_IsFocused) ? ImGuiCol_TabSelected : ImGuiCol_TabDimmedSelected);
+    const ImU32 col = GetColorU32(GImGuiLook.On ? ImGuiCol_Border : (flags & ImGuiTabBarFlags_IsFocused) ? ImGuiCol_TabSelected : ImGuiCol_TabDimmedSelected);
     if (g.Style.TabBarBorderSize > 0.0f)
     {
         const float y = tab_bar->BarRect.Max.y;
@@ -10356,7 +10404,7 @@ bool    ImGui::TabItemEx(ImGuiTabBar* tab_bar, const char* label, bool* p_open, 
         ImDrawList* display_draw_list = window->DrawList;
         const ImU32 tab_col = GetColorU32((held || hovered) ? ImGuiCol_TabHovered : tab_contents_visible ? (tab_bar_focused ? ImGuiCol_TabSelected : ImGuiCol_TabDimmedSelected) : (tab_bar_focused ? ImGuiCol_Tab : ImGuiCol_TabDimmed));
         TabItemBackground(display_draw_list, bb, flags, tab_col);
-        if (tab_contents_visible && (tab_bar->Flags & ImGuiTabBarFlags_DrawSelectedOverline) && style.TabBarOverlineSize > 0.0f)
+        if (!GImGuiLook.On && tab_contents_visible && (tab_bar->Flags & ImGuiTabBarFlags_DrawSelectedOverline) && style.TabBarOverlineSize > 0.0f)
         {
             // Might be moved to TabItemBackground() ?
             ImVec2 tl = bb.GetTL() + ImVec2(0, 1.0f * g.CurrentDpiScale);
@@ -10451,7 +10499,7 @@ ImVec2 ImGui::TabItemCalcSize(const char* label, bool has_close_button_or_unsave
 {
     ImGuiContext& g = *GImGui;
     ImVec2 label_size = CalcTextSize(label, NULL, true);
-    ImVec2 size = ImVec2(label_size.x + g.Style.FramePadding.x, label_size.y + g.Style.FramePadding.y * 2.0f);
+    ImVec2 size = ImVec2(label_size.x + g.Style.FramePadding.x, label_size.y + g.Style.FramePadding.y * 2.0f + LookTitleExtra());
     if (has_close_button_or_unsaved_marker)
         size.x += g.Style.FramePadding.x + (g.Style.ItemInnerSpacing.x + g.FontSize); // We use Y intentionally to fit the close button circle.
     else
@@ -10472,6 +10520,14 @@ void ImGui::TabItemBackground(ImDrawList* draw_list, const ImRect& bb, ImGuiTabI
     IM_UNUSED(flags);
     IM_ASSERT(width > 0.0f);
     const float rounding = ImMax(0.0f, ImMin((flags & ImGuiTabItemFlags_Button) ? g.Style.FrameRounding : g.Style.TabRounding, width * 0.5f - 1.0f));
+    if (GImGuiLook.On) // x90: a pill inside the strip rather than a tab standing on its bottom edge
+    {
+        const float inset = IM_ROUND(g.FontSize * 0.19f);
+        const ImVec2 p0(bb.Min.x, bb.Min.y + inset), p1(bb.Max.x, bb.Max.y - inset - 1.0f);
+        if (col & IM_COL32_A_MASK)
+            draw_list->AddRectFilled(p0, p1, col, ImMin(g.Style.TabRounding, (p1.y - p0.y) * 0.5f));
+        return;
+    }
     const float y1 = bb.Min.y + 1.0f;
     const float y2 = bb.Max.y - g.Style.TabBarBorderSize;
     draw_list->PathLineTo(ImVec2(bb.Min.x, y2));
@@ -10506,11 +10562,9 @@ void ImGui::TabItemLabelAndCloseButton(ImDrawList* draw_list, const ImRect& bb, 
 
     // In Style V2 we'll have full override of all colors per state (e.g. focused, selected)
     // But right now if you want to alter text color of tabs this is what you need to do.
-#if 0
-    const float backup_alpha = g.Style.Alpha;
-    if (!is_contents_visible)
-        g.Style.Alpha *= 0.7f;
-#endif
+    const float backup_alpha = g.Style.Alpha; // x90: tabs that aren't open are dimmed (text and icon)
+    if (GImGuiLook.On && !is_contents_visible && !(flags & ImGuiTabItemFlags_Button))
+        g.Style.Alpha *= (g.HoveredId == tab_id) ? 0.85f : 0.6f;
 
     // Render text label (with clipping + alpha gradient) + unsaved marker
     ImRect text_pixel_clip_bb(bb.Min.x + frame_padding.x, bb.Min.y + frame_padding.y, bb.Max.x - frame_padding.x, bb.Max.y);
@@ -10575,10 +10629,7 @@ void ImGui::TabItemLabelAndCloseButton(ImDrawList* draw_list, const ImRect& bb, 
     LogSetNextTextDecoration("/", "\\");
     RenderTextEllipsis(draw_list, text_ellipsis_clip_bb.Min, text_ellipsis_clip_bb.Max, text_pixel_clip_bb.Max.x, ellipsis_max_x, label, NULL, &label_size);
 
-#if 0
-    if (!is_contents_visible)
-        g.Style.Alpha = backup_alpha;
-#endif
+    g.Style.Alpha = backup_alpha;
 
     if (out_just_closed)
         *out_just_closed = close_button_pressed;

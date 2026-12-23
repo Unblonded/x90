@@ -219,6 +219,16 @@ typedef int ImGuiWindowRefreshFlags;    // -> enum ImGuiWindowRefreshFlags_ // F
 
 #ifndef GImGui
 extern IMGUI_API ImGuiContext* GImGui;  // Current implicit context pointer
+
+// x90: the app's look. Off by default, so anything else built from this copy (the in-game overlay) is stock ImGui.
+struct ImGuiLook
+{
+    bool    On = false;                                         // rounded dock cards, pill tabs, chevrons, small filled checkboxes, ...
+    ImU32   Ink = IM_COL32(12, 13, 16, 255);                    // what is drawn on top of the accent colour (check marks)
+    ImU32   (*IconTint)(unsigned int c, ImU32 col) = NULL;      // colour for an icon glyph (private use area) in a text drawn in `col`
+};
+extern IMGUI_API ImGuiLook GImGuiLook;
+IMGUI_API float LookTitleExtra(); // extra height of title bars and tab strips (0 when the look is off)
 #endif
 
 //-----------------------------------------------------------------------------

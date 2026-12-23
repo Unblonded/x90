@@ -43,9 +43,8 @@ inline const char* const kWinCodeFilter = ICON_FILTER "  Code Filter###Code Filt
 inline const char* const kWinInject = ICON_NEEDLE "  DLL Injection###Injected DLLs";
 inline const char* const kWinScriptGui = ICON_SLIDERS "  Script GUI###Script GUI";
 
-// Status colours keep a hint of hue so they stay readable, but are desaturated to sit in the
-// monochrome palette.
-inline const ImVec4 kColErr(0.90f, 0.58f, 0.58f, 1.0f);
+// Status colours.
+inline const ImVec4 kColErr(0.97f, 0.49f, 0.48f, 1.0f);
 // A warning line in the error colour: icon + text (printf-style).
 inline void ErrorText(const char* fmt, ...) IM_FMTARGS(1);
 inline void ErrorText(const char* fmt, ...)
@@ -57,9 +56,9 @@ inline void ErrorText(const char* fmt, ...)
     va_end(ap);
     ImGui::TextColored(kColErr, ICON_WARNING "  %s", buf);
 }
-inline const ImVec4 kColOk(0.70f, 0.82f, 0.74f, 1.0f);
-inline const ImVec4 kColChanged(0.92f, 0.64f, 0.58f, 1.0f);
-inline const ImVec4 kColAccent = Glass::kAccentHi;
+inline const ImVec4 kColOk(0.42f, 0.83f, 0.60f, 1.0f);
+inline const ImVec4 kColChanged(1.00f, 0.63f, 0.42f, 1.0f);
+inline const ImVec4& kColAccent = Glass::kAccentHi; // a reference: the accent can change while running
 
 inline std::string HumanSize(uint64_t b)
 {

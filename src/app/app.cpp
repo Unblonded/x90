@@ -841,7 +841,8 @@ std::vector<App::SavedSetting> App::SettingsTable()
         I("TablePanelHeight", m_tablePanelH, 0, 4000), I("CppOutputHeight", m_cppOutPx, 40, 3000),
         // Settings window
         I("ReattachDelayMs", m_reattachDelayMs, 0, 10000), I("InjectTimeoutSec", m_injectTimeoutSec, 5, 120),
-        I("UiZoom", m_uiZoom, 75, 150), B("SmoothScroll", m_smoothScroll), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
+        I("UiZoom", m_uiZoom, 75, 150), I("Accent", m_accent, 0, Glass::kAccentCount - 1), B("IconColors", m_iconColors),
+        B("SmoothScroll", m_smoothScroll), I("WheelLines", *m_hex.WheelLinesSetting(), 1, 20),
         I("ChangeFadeMs", *m_hex.ChangeFadeSetting(), 0, 5000),
     };
 }
@@ -929,11 +930,18 @@ void App::DrawSettings()
     float listW = 0.f;
     for (const char* p : kPages) listW = ImMax(listW, ImGui::CalcTextSize(p).x);
     listW = ImMin(listW + Px(28), ImGui::GetContentRegionAvail().x * 0.4f);
-    ImGui::BeginChild("##pages", ImVec2(listW, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("##pages", ImVec2(listW, 0), ImGuiChildFlags_None);
+    ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, Px(3)));
+    ImGui::Indent(Px(4));
     for (int i = 0; i < pageCount; i++)
-        if (ImGui::Selectable(kPages[i], m_settingsPage == i)) m_settingsPage = i;
+        if (ImGui::Selectable(kPages[i], m_settingsPage == i, 0, ImVec2(0, ImGui::GetFrameHeight()))) m_settingsPage = i;
+    ImGui::Unindent(Px(4));
+    ImGui::PopStyleVar(2);
     ImGui::EndChild();
-    ImGui::SameLine();
+    ImGui::SameLine(0, Px(8));
+    ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
+    ImGui::SameLine(0, Px(14));
 
     ImGui::BeginChild("##page", ImVec2(0, 0), ImGuiChildFlags_None);
     const float fieldW = ImMin(Px(200), ImGui::GetContentRegionAvail().x * 0.5f);
@@ -970,6 +978,31 @@ void App::DrawSettings()
         break;
 
     case 1: // Appearance
+        ImGui::SeparatorText("Accent colour");
+        for (int i = 0; i < Glass::kAccentCount; i++)
+        {
+            // A swatch per preset; the current one has a ring round it.
+            const float d = Px(26);
+            ImGui::PushID(i);
+            if (i) ImGui::SameLine(0, Px(6));
+            const ImVec2 p = ImGui::GetCursorScreenPos(), c(p.x + d * 0.5f, p.y + d * 0.5f);
+            if (ImGui::InvisibleButton("##accent", ImVec2(d, d))) m_accent = i;
+            const bool over = ImGui::IsItemHovered();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImU32 col = ImGui::ColorConvertFloat4ToU32(Glass::kAccents[i].color);
+            dl->AddCircleFilled(c, d * 0.32f, col);
+            if (m_accent == i) dl->AddCircle(c, d * 0.5f - 1.f, col, 0, Px(2));
+            else if (over) dl->AddCircle(c, d * 0.5f - 1.f, IM_COL32(255, 255, 255, 70), 0, Px(1.5f));
+            ImGui::SetItemTooltip("%s", Glass::kAccents[i].name);
+            ImGui::PopID();
+        }
+        ImGui::SameLine(0, Px(12));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (Px(26) - ImGui::GetTextLineHeight()) * 0.5f);
+        ImGui::TextDisabled("%s", Glass::kAccents[m_accent].name);
+        ImGui::BeginDisabled(m_accent == Glass::kAccentMono);
+        ImGui::Checkbox("Coloured icons", &m_iconColors);
+        hint("In menus, tabs and buttons. The Mono accent always has grey icons.");
+        ImGui::EndDisabled();
         ImGui::SeparatorText("Size");
         sliderInt("Interface zoom", &m_uiZoom, 75, 150, "%d%%");
         hint("On top of each monitor's own scaling. Text is drawn from the same font at any zoom, so\n"
@@ -1966,6 +1999,8 @@ void App::Frame()
     }
     PollReattach();
     CheckSettingsChanged();
+    Glass::SetAccent(m_accent);
+    Glass::SetIconColors(m_iconColors);
     Glass::SetUserZoom(m_uiZoom / 100.f);
     Glass::SetSmoothScroll(m_smoothScroll);
 
@@ -2013,12 +2048,7 @@ void App::Frame()
     Glass::PrepareWindow("##statusbar");
     DrawStatusBar();
     Glass::PrepareMain();
-
-    // The dockspace host stays clear so the backdrop shows between docked panes.
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
-    // Tabs carry their own close buttons; the per-pane X would just duplicate them.
-    ImGuiID dock = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), (ImGuiDockNodeFlags)ImGuiDockNodeFlags_NoCloseButton);
-    ImGui::PopStyleColor();
+    const ImGuiID dock = Glass::DockSpace();
     if (!m_layoutInit)
     {
         m_layoutInit = true;
@@ -2122,8 +2152,11 @@ void App::DrawMenuBar()
 {
     // A taller bar: it doubles as the window's title bar (see Glass::Caption and WM_NCHITTEST).
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                        ImVec2(ImGui::GetStyle().FramePadding.x, (Px(33) - ImGui::GetFontSize()) * 0.5f));
+                        ImVec2(ImGui::GetStyle().FramePadding.x, (Px(38) - ImGui::GetFontSize()) * 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.f); // straight on the backdrop, without an edge line
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
     bool barOpen = ImGui::BeginMainMenuBar();
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     if (!barOpen) return;
 
@@ -2137,10 +2170,9 @@ void App::DrawMenuBar()
     cap.blocked = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) ||
                   (g.HoveredWindow && g.HoveredWindow != ImGui::GetCurrentWindow());
     ImDrawList* bar = ImGui::GetWindowDrawList();
-    bar->AddLine(ImVec2(barMin.x, barMax.y - 1), ImVec2(barMax.x, barMax.y - 1), IM_COL32(255, 255, 255, 18));
 
     // Brand mark, matching the app icon.
-    const float logo = IM_ROUND(Px(22));
+    const float logo = IM_ROUND(Px(23));
     Glass::AsmLogo(bar, ImVec2(IM_ROUND(barMin.x + Px(12)), IM_ROUND(barMin.y + (barMax.y - barMin.y - logo) * 0.5f)), logo, m_mono);
     ImGui::SetCursorPosX(Px(12) + logo + Px(8));
     const float menusX0 = ImGui::GetCursorScreenPos().x;
@@ -2251,7 +2283,8 @@ void App::DrawMenuBar()
         tool(m_showOpcodes, kWinOpcodes);
         ImGui::EndMenu();
     }
-    cap.solid.push_back(ImVec4(menusX0, barMin.y, ImGui::GetItemRectMax().x, barMax.y));
+    const float menusX1 = ImGui::GetItemRectMax().x;
+    cap.solid.push_back(ImVec4(menusX0, barMin.y, menusX1, barMax.y));
 
     // Window buttons, flush right like the system ones. Maximize is answered by the window
     // procedure (HTMAXBUTTON) so Windows 11 can show snap layouts; the UI only draws it.
@@ -2286,39 +2319,71 @@ void App::DrawMenuBar()
     captionButton(1, IsZoomed(hwnd) ? ICON_WIN_RESTORE : ICON_WIN_MAX, nullptr, false);
     if (captionButton(2, ICON_WIN_CLOSE, "##capclose", true)) RequestQuit();
 
-    // Quick attach pill left of the window buttons, with a status light that pulses while attached.
-    const char* label = m_proc.IsOpen() ? m_proc.Name().c_str() : "No process";
-    const float dotGap = Px(22);
-    float w = ImGui::CalcTextSize(label).x + dotGap + Px(44);
-    ImGui::SetCursorScreenPos(ImVec2(capX - w + Px(4), barMin.y));
-    ImGui::AlignTextToFramePadding();
-    ImVec2 pill0 = ImGui::GetCursorScreenPos();
-    ImVec2 pillSize(w - Px(16), ImGui::GetFrameHeight() - Px(4));
-    pill0.y = ImGui::GetWindowPos().y + (ImGui::GetWindowHeight() - pillSize.y) * 0.5f;
-    ImVec2 pill1(pill0.x + pillSize.x, pill0.y + pillSize.y);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(pill0, pill1, IM_COL32(255, 255, 255, 14), pillSize.y * 0.5f);
-    dl->AddRect(pill0, pill1, IM_COL32(255, 255, 255, 34), pillSize.y * 0.5f);
-    ImVec2 dot(pill0.x + Px(14), (pill0.y + pill1.y) * 0.5f);
-    ImVec4 dotCol = m_proc.IsOpen() ? kColOk : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-    if (m_proc.IsOpen())
+    // The process being worked on, centred like an address bar: click it to choose another.
+    const bool open = m_proc.IsOpen();
+    const float x0Min = menusX1 + Px(14), x1Max = capX - Px(14);
+    const float boxW = ImMin(Px(380), x1Max - x0Min);
+    if (boxW > Px(80))
     {
-        float pulse = 0.5f + 0.5f * sinf((float)ImGui::GetTime() * 2.4f);
-        Glass::Glow(dl, dot, Px(9 + 3 * pulse), ImVec4(dotCol.x, dotCol.y, dotCol.z, 0.35f + 0.25f * pulse));
-    }
-    dl->AddCircleFilled(dot, Px(3.5f), ImGui::ColorConvertFloat4ToU32(dotCol));
+        const float boxH = IM_ROUND(Px(26));
+        const ImVec2 b0(IM_ROUND(ImClamp((barMin.x + barMax.x - boxW) * 0.5f, x0Min, x1Max - boxW)),
+                        IM_ROUND((barMin.y + barMax.y - boxH) * 0.5f));
+        const ImVec2 b1(b0.x + boxW, b0.y + boxH);
+        ImGui::SetCursorScreenPos(b0);
+        if (ImGui::InvisibleButton("##process", ImVec2(boxW, boxH))) m_openPicker = true;
+        const bool over = ImGui::IsItemHovered();
+        ImGui::SetItemTooltip("Click to choose a process (Ctrl+O)");
+        cap.solid.push_back(ImVec4(b0.x, b0.y, b1.x, b1.y));
 
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dotGap);
-    ImGui::PushStyleColor(ImGuiCol_Text, m_proc.IsOpen() ? ImGui::GetStyleColorVec4(ImGuiCol_Text)
-                                                         : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
-    if (ImGui::Selectable(label, false, 0, ImVec2(w - dotGap - Px(28), 0))) m_openPicker = true;
-    bool pillHovered = ImGui::IsItemHovered();
-    ImGui::PopStyleColor(3);
-    if (pillHovered) dl->AddRect(pill0, pill1, ImGui::GetColorU32(ImGuiCol_SliderGrab), pillSize.y * 0.5f, 0, 1.5f);
-    cap.solid.push_back(ImVec4(pill0.x, pill0.y, pill1.x, pill1.y));
-    ImGui::SetItemTooltip("Click to choose a process (Ctrl+O)");
+        const float rounding = Px(7), ty = b0.y + (boxH - ImGui::GetTextLineHeight()) * 0.5f, midY = (b0.y + b1.y) * 0.5f;
+        const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        // Not attached is the one thing to fix first: the box is outlined in the accent colour.
+        bar->AddRectFilled(b0, b1, ImGui::GetColorU32(over ? ImVec4(1, 1, 1, 0.095f) : ImVec4(1, 1, 1, 0.055f)), rounding);
+        const ImVec4 edge = open && !over ? ImVec4(1, 1, 1, 0.09f) : ImVec4(Glass::kAccent.x, Glass::kAccent.y, Glass::kAccent.z, over ? 0.75f : 0.42f);
+        bar->AddRect(b0, b1, ImGui::GetColorU32(edge), rounding);
+        if (open)
+        {
+            // Status light, the exe's icon and name; what kind of process on the right.
+            const ImVec2 dot(b0.x + Px(14), midY);
+            const float pulse = 0.5f + 0.5f * sinf((float)ImGui::GetTime() * 2.4f);
+            const ImVec4 light = m_proc.IsSuspended() ? kColChanged : kColOk;
+            Glass::Glow(bar, dot, Px(8 + 3 * pulse), ImVec4(light.x, light.y, light.z, 0.30f + 0.25f * pulse));
+            bar->AddCircleFilled(dot, Px(3.5f), ImGui::ColorConvertFloat4ToU32(light));
+            float x = b0.x + Px(28);
+            if (const ImTextureID icon = m_proc.Modules().empty() ? (ImTextureID)0 : ProcIcon(m_proc.Modules()[0].path))
+            {
+                const float s = IM_ROUND(Px(16)), iy = IM_ROUND(midY - s * 0.5f);
+                bar->AddImage(icon, ImVec2(x, iy), ImVec2(x + s, iy + s));
+                x += s + Px(8);
+            }
+            char info[48];
+            snprintf(info, sizeof(info), "%s%s  PID %lu", m_proc.IsSuspended() ? "paused  " : "", m_proc.Is64() ? "x64" : "x86", m_proc.Pid());
+            const float infoW = ImGui::CalcTextSize(info).x, infoX = b1.x - Px(28) - infoW;
+            ImFont* bold = Glass::GetFonts().bold ? Glass::GetFonts().bold : ImGui::GetFont();
+            const float nameW = bold->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.f, m_proc.Name().c_str()).x;
+            const bool showInfo = x + nameW + Px(12) < infoX;
+            const ImVec4 clip(x, b0.y, showInfo ? infoX - Px(6) : b1.x - Px(28), b1.y);
+            bar->AddText(bold, ImGui::GetFontSize(), ImVec2(x, ty), ImGui::GetColorU32(ImGuiCol_Text), m_proc.Name().c_str(), nullptr, 0.f, &clip);
+            if (showInfo) bar->AddText(ImVec2(infoX, ty), dim, info);
+        }
+        else
+        {
+            const char* text = m_reattachName.empty() ? ICON_LINK "  Attach to a process" : ICON_REFRESH "  Waiting for the game";
+            bar->AddText(ImVec2(b0.x + Px(12), ty), ImGui::GetColorU32(ImGuiCol_Text), text);
+            const char* key = "Ctrl+O";
+            const float keyX = b1.x - Px(28) - ImGui::CalcTextSize(key).x;
+            if (b0.x + Px(12) + ImGui::CalcTextSize(text).x + Px(12) < keyX) bar->AddText(ImVec2(keyX, ty), dim, key);
+        }
+        const ImVec2 cs = ImGui::CalcTextSize(ICON_CHEVRON_DOWN);
+        const float chevron = ImGui::GetFontSize() * 0.75f; // the glyph is large for its line
+        bar->AddText(ImGui::GetFont(), chevron, ImVec2(b1.x - Px(10) - cs.x * 0.75f, midY - cs.y * 0.375f), dim, ICON_CHEVRON_DOWN);
+        if (m_scanner.Busy())
+        {
+            // A running scan's progress along the bottom edge.
+            const float x0 = b0.x + rounding, x1 = b1.x - rounding;
+            bar->AddRectFilled(ImVec2(x0, b1.y - Px(2)), ImVec2(x0 + (x1 - x0) * m_scanner.Progress(), b1.y), ImGui::GetColorU32(Glass::kAccent), Px(1));
+        }
+    }
     ImGui::EndMainMenuBar();
 }
 
@@ -2326,13 +2391,16 @@ void App::DrawStatusBar()
 {
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
     float h = ImGui::GetFrameHeight();
-    if (ImGui::BeginViewportSideBar("##statusbar", ImGui::GetMainViewport(), ImGuiDir_Down, h, flags))
+    ImGui::SetNextWindowBgAlpha(0.f); // straight on the backdrop, without an edge line
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+    const bool barOpen = ImGui::BeginViewportSideBar("##statusbar", ImGui::GetMainViewport(), ImGuiDir_Down, h, flags);
+    ImGui::PopStyleColor();
+    if (barOpen)
     {
         if (ImGui::BeginMenuBar())
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 wp = ImGui::GetWindowPos();
-            dl->AddLine(wp, ImVec2(wp.x + ImGui::GetWindowWidth(), wp.y), IM_COL32(255, 255, 255, 18));
             const float midY = wp.y + ImGui::GetWindowHeight() * 0.5f;
 
             // Connection light, then process facts.
@@ -2466,44 +2534,54 @@ static ImTextureID LoadExeIcon(const std::string& path, int size)
     return tex;
 }
 
+// 32 pixels: scaled down where it is drawn, and enough for a 20-unit icon on a 175% monitor.
+ImTextureID App::ProcIcon(const std::string& path)
+{
+    if (path.empty()) return 0;
+    const auto it = m_procIcons.find(path);
+    return it != m_procIcons.end() ? it->second : (m_procIcons[path] = LoadExeIcon(path, 32));
+}
+
 void App::DrawProcessPicker()
 {
     if (m_openPicker)
     {
         m_openPicker = false;
         m_procList = Process::Enumerate();
-        ImGui::OpenPopup("Attach to Process");
+        ImGui::OpenPopup(ICON_LINK "  Attach to Process###attach");
     }
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowSize(ImVec2(Px(560), Px(520)), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(Px(620), Px(560)), ImGuiCond_Appearing);
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (!ImGui::BeginPopupModal("Attach to Process", nullptr)) return;
+    if (!ImGui::BeginPopupModal(ICON_LINK "  Attach to Process###attach", nullptr)) return;
+
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    const float refreshW = ImGui::CalcTextSize(ICON_REFRESH).x + ImGui::GetStyle().FramePadding.x * 2;
+    ImGui::SetNextItemWidth(-(refreshW + ImGui::GetStyle().ItemSpacing.x));
+    ImGui::InputTextWithHint("##pfilter", m_procAppsOnly ? ICON_SEARCH "  Name, window title or PID" : ICON_SEARCH "  Name or PID",
+                             m_procFilter, sizeof(m_procFilter));
+    ImGui::SameLine();
+    if (ImGui::Button(ICON_REFRESH "##prefresh", ImVec2(refreshW, 0))) m_procList = Process::Enumerate();
+    ImGui::SetItemTooltip("Refresh the list");
 
     // Applications (processes with a window, like Task Manager's Apps) or every process.
     if (Glass::SegmentedButton("Applications", m_procAppsOnly)) m_procAppsOnly = true;
-    ImGui::SameLine(0, 0);
+    ImGui::SameLine(0, Px(2));
     if (Glass::SegmentedButton("All processes", !m_procAppsOnly)) m_procAppsOnly = false;
-    ImGui::SameLine();
-    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-    ImGui::SetNextItemWidth(Px(-90));
-    ImGui::InputTextWithHint("##pfilter", m_procAppsOnly ? "Filter by name, window title or PID" : "Filter by name or PID",
-                             m_procFilter, sizeof(m_procFilter));
-    ImGui::SameLine();
-    if (ImGui::Button(ICON_REFRESH "  Refresh")) m_procList = Process::Enumerate();
 
     DWORD chosen = 0;
     static DWORD selected = 0;
-    float footer = ImGui::GetFrameHeightWithSpacing() + 4;
+    const float footer = ImGui::GetFrameHeightWithSpacing() + Px(6);
     ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                          ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_Hideable;
-    if (ImGui::BeginTable("##procs", 5, tf, ImVec2(0, -footer)))
+    if (ImGui::BeginTable("##processes", 5, tf, ImVec2(0, -footer)))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, Px(70));
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 1.f);
-        ImGui::TableSetupColumn("Window", ImGuiTableColumnFlags_WidthStretch, 1.3f);
-        ImGui::TableSetupColumn("Arch", ImGuiTableColumnFlags_WidthFixed, Px(45));
-        ImGui::TableSetupColumn("Threads", ImGuiTableColumnFlags_WidthFixed, Px(60));
+        ImGui::TableSetupColumn("Window", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+        ImGui::TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending, Px(58));
+        ImGui::TableSetupColumn("Arch", ImGuiTableColumnFlags_WidthFixed, Px(48));
+        ImGui::TableSetupColumn("Threads", ImGuiTableColumnFlags_WidthFixed, Px(64));
         ImGui::TableSetColumnEnabled(4, !m_procAppsOnly);
         ImGui::TableHeadersRow();
 
@@ -2516,9 +2594,9 @@ void App::DrawProcessPicker()
                     int c = 0;
                     switch (spec.ColumnIndex)
                     {
-                    case 0: c = a.pid < b.pid ? -1 : a.pid > b.pid; break;
-                    case 1: c = _stricmp(a.name.c_str(), b.name.c_str()); break;
-                    case 2: c = _stricmp(a.title.c_str(), b.title.c_str()); break;
+                    case 0: c = _stricmp(a.name.c_str(), b.name.c_str()); break;
+                    case 1: c = _stricmp(a.title.c_str(), b.title.c_str()); break;
+                    case 2: c = a.pid < b.pid ? -1 : a.pid > b.pid; break;
                     case 3: c = (int)a.is64 - (int)b.is64; break;
                     case 4: c = a.threads < b.threads ? -1 : a.threads > b.threads; break;
                     }
@@ -2528,11 +2606,16 @@ void App::DrawProcessPicker()
             }
         }
 
-        const float iconSize = ImGui::GetTextLineHeight();
+        const float iconSize = IM_ROUND(Px(20)), lineH = ImGui::GetTextLineHeight(), textY = IM_ROUND((iconSize - lineH) * 0.5f);
         int iconsLoaded = 0; // a few new icons a frame, so opening the list never stalls
         // A PID typed in the filter finds that process even without a window (console programs:
         // their window belongs to the console host).
         const bool pidFilter = m_procFilter[0] && strspn(m_procFilter, "0123456789") == strlen(m_procFilter);
+        auto cellText = [&](const char* text, bool dim) { // centred on the row's icon
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + textY);
+            if (dim) ImGui::TextDisabled("%s", text);
+            else ImGui::TextUnformatted(text);
+        };
         for (const auto& p : m_procList)
         {
             if (m_hideInaccessible && !p.accessible) continue;
@@ -2542,49 +2625,55 @@ void App::DrawProcessPicker()
                 continue;
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
+            ImGui::PushID((int)p.pid);
             if (!p.accessible) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            char id[32];
-            snprintf(id, sizeof(id), "%lu", p.pid);
-            if (ImGui::Selectable(id, selected == p.pid, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick))
+            const ImVec2 rowPos = ImGui::GetCursorPos();
+            if (ImGui::Selectable("##row", selected == p.pid, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick,
+                                  ImVec2(0, iconSize)))
             {
                 selected = p.pid;
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) chosen = p.pid;
             }
-            ImGui::TableNextColumn();
             // The exe's icon, then its name.
             ImTextureID icon = 0;
-            if (!p.path.empty())
+            const auto known = m_procIcons.find(p.path);
+            if (known != m_procIcons.end()) icon = known->second;
+            else if (!p.path.empty() && iconsLoaded < 6 && ImGui::IsItemVisible())
             {
-                auto it = m_procIcons.find(p.path);
-                if (it != m_procIcons.end()) icon = it->second;
-                else if (iconsLoaded < 6 && ImGui::IsRectVisible(ImVec2(iconSize, iconSize)))
-                {
-                    iconsLoaded++;
-                    icon = m_procIcons[p.path] = LoadExeIcon(p.path, (int)iconSize);
-                }
+                iconsLoaded++;
+                icon = ProcIcon(p.path);
             }
+            ImGui::SetCursorPos(ImVec2(rowPos.x + Px(4), rowPos.y));
             if (icon) ImGui::Image(icon, ImVec2(iconSize, iconSize));
             else ImGui::Dummy(ImVec2(iconSize, iconSize));
             ImGui::SameLine();
+            ImGui::SetCursorPosY(rowPos.y + textY);
             ImGui::TextUnformatted(p.name.c_str());
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(p.title.c_str());
+            cellText(p.title.c_str(), true);
             if (!p.title.empty() && ImGui::IsItemHovered() && ImGui::CalcTextSize(p.title.c_str()).x > ImGui::GetColumnWidth())
                 ImGui::SetTooltip("%s", p.title.c_str());
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(p.accessible ? (p.is64 ? "x64" : "x86") : "-");
+            cellText(std::to_string(p.pid).c_str(), false);
             ImGui::TableNextColumn();
-            ImGui::Text("%lu", p.threads);
+            cellText(p.accessible ? (p.is64 ? "x64" : "x86") : "-", true);
+            ImGui::TableNextColumn();
+            cellText(std::to_string(p.threads).c_str(), true);
             if (!p.accessible) ImGui::PopStyleColor();
+            ImGui::PopID();
         }
         ImGui::EndTable();
     }
 
-    ImGui::BeginDisabled(selected == 0);
-    if (ImGui::Button("Attach", ImVec2(Px(120), 0)) || (selected && ImGui::IsKeyPressed(ImGuiKey_Enter))) chosen = selected;
-    ImGui::EndDisabled();
+    // Cancel and Attach, flush right.
+    ImGui::Dummy(ImVec2(0, 0));
+    const float btnW = Px(110);
+    ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - btnW * 2 - ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::Button("Cancel", ImVec2(btnW, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
     ImGui::SameLine();
-    if (ImGui::Button("Cancel", ImVec2(Px(120), 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+    ImGui::BeginDisabled(selected == 0);
+    if (Glass::AccentButton("Attach", ImVec2(btnW, 0)) || (selected && ImGui::IsKeyPressed(ImGuiKey_Enter))) chosen = selected;
+    ImGui::EndDisabled();
     if (chosen)
     {
         Attach(chosen);
@@ -2604,40 +2693,25 @@ void App::DrawScanner()
     ImGui::BeginDisabled(!attached || busy);
 
     bool doFirst = false, doNext = false;
-    float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3.f;
-    // The step you'd take next gets the filled accent button.
-    if (!hasResults)
-    {
-        if (Glass::AccentButton(ICON_SEARCH "  First Scan", ImVec2(bw, 0))) doFirst = true;
-    }
-    else if (ImGui::Button(ICON_REFRESH "  New Scan", ImVec2(bw, 0)))
-    {
-        m_scanner.Reset();
-        m_resSel.Clear();
-        if (!CompareAllowed(m_opts.compare, m_opts.type, true)) m_opts.compare = ScanCompare::Exact;
-        hasResults = false;
-    }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!hasResults);
-    if (hasResults ? Glass::AccentButton(ICON_FORWARD "  Next Scan", ImVec2(bw, 0))
-                   : ImGui::Button(ICON_FORWARD "  Next Scan", ImVec2(bw, 0)))
-        doNext = true;
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!m_scanner.CanUndo());
-    if (ImGui::Button(ICON_UNDO "  Undo Scan", ImVec2(bw, 0))) { m_scanner.Undo(); m_resSel.Clear(); }
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-
-    ImGui::Spacing();
-    const float labelW = Px(90);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float fullW = ImGui::GetContentRegionAvail().x;
+    // Two fields side by side, each under its label; one above the other when the panel is narrow.
+    const bool wide = fullW > Px(320);
+    const float colW = wide ? IM_TRUNC((fullW - style.ItemSpacing.x) * 0.5f) : fullW;
+    auto beginField = [&](const char* label) {
+        ImGui::BeginGroup();
+        ImGui::GetCurrentWindow()->DC.CurrLineTextBaseOffset = 0.f; // level with the field before it on this row
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, Px(3)));
+        ImGui::TextDisabled("%s", label);
+        ImGui::PopStyleVar();
+        ImGui::SetNextItemWidth(colW);
+    };
+    auto endField = [] { ImGui::EndGroup(); };
 
     // Value type
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Value type");
-    ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(-FLT_MIN);
     // Byte patterns are scanned in Search > AOB Scan (wildcards, | offsets, module ranges), not here.
     if (m_opts.type == ValueType::ByteArray && !hasResults) m_opts.type = ValueType::Int32;
+    beginField("Value type");
     ImGui::BeginDisabled(hasResults);
     if (ImGui::BeginCombo("##vtype", m_opts.allTypes ? "All (number types)" : ValueTypeName(m_opts.type)))
     {
@@ -2668,13 +2742,14 @@ void App::DrawScanner()
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
+    if (hasResults && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Fixed while there are results: New Scan to change it");
+    endField();
 
     // Scan type
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Scan type");
-    ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (wide) ImGui::SameLine();
     if (!CompareAllowed(m_opts.compare, m_opts.type, !hasResults)) m_opts.compare = ScanCompare::Exact;
+    beginField("Scan type");
     if (ImGui::BeginCombo("##ctype", ScanCompareName(m_opts.compare)))
     {
         for (int c = 0; c < (int)ScanCompare::Count; c++)
@@ -2684,37 +2759,114 @@ void App::DrawScanner()
         }
         ImGui::EndCombo();
     }
+    endField();
 
-    // Values
+    // The value: a taller box, with its option (Hex or match case) as a switch at the end of the row.
     bool enter = false;
     if (CompareNeedsValue(m_opts.compare))
     {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(CompareNeedsTwoValues(m_opts.compare) ? "From" : "Value");
-        ImGui::SameLine(labelW);
-        ImGui::SetNextItemWidth(-FLT_MIN);
+        const bool two = CompareNeedsTwoValues(m_opts.compare);
+        const bool canHex = IsNumeric(m_opts.type) && !IsFloat(m_opts.type) && !m_opts.allTypes;
+        const bool canCase = m_opts.type == ValueType::String || m_opts.type == ValueType::WString;
+        const char* option = canHex ? "Hex" : canCase ? "Aa" : nullptr;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, Px(3)));
+        ImGui::TextDisabled(two ? "Between" : "Value");
+        ImGui::PopStyleVar();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, Px(6)));
+        const float optW = option ? ImGui::CalcTextSize(option).x + style.FramePadding.x * 2 + style.ItemSpacing.x : 0.f;
+        const float boxW = two ? IM_TRUNC((fullW - optW - style.ItemSpacing.x) * 0.5f) : fullW - optW;
         const char* hint = IsFloat(m_opts.type) && !m_opts.allTypes ? "100.5" : "100";
         if (m_mono) ImGui::PushFont(m_mono);
-        enter |= ImGui::InputTextWithHint("##v1", hint, m_value1, sizeof(m_value1), ImGuiInputTextFlags_EnterReturnsTrue);
-        if (m_mono) ImGui::PopFont();
-        if (CompareNeedsTwoValues(m_opts.compare))
+        ImGui::SetNextItemWidth(boxW);
+        enter |= ImGui::InputTextWithHint("##v1", two ? "from" : hint, m_value1, sizeof(m_value1), ImGuiInputTextFlags_EnterReturnsTrue);
+        if (two)
         {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("To");
-            ImGui::SameLine(labelW);
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            if (m_mono) ImGui::PushFont(m_mono);
-            enter |= ImGui::InputText("##v2", m_value2, sizeof(m_value2), ImGuiInputTextFlags_EnterReturnsTrue);
-            if (m_mono) ImGui::PopFont();
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(boxW);
+            enter |= ImGui::InputTextWithHint("##v2", "to", m_value2, sizeof(m_value2), ImGuiInputTextFlags_EnterReturnsTrue);
         }
-        ImGui::SetCursorPosX(labelW);
-        if (IsNumeric(m_opts.type) && !IsFloat(m_opts.type) && !m_opts.allTypes) ImGui::Checkbox("Hex", &m_opts.hexInput);
-        if (m_opts.type == ValueType::String || m_opts.type == ValueType::WString)
-            ImGui::Checkbox("Case sensitive", &m_opts.caseSensitive);
+        const float boxH = ImGui::GetItemRectSize().y;
+        if (m_mono) ImGui::PopFont();
+        if (option)
+        {
+            bool& on = canHex ? m_opts.hexInput : m_opts.caseSensitive;
+            ImGui::SameLine();
+            // The mono box is a little shorter than this font's button would be.
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, (boxH - ImGui::GetFontSize()) * 0.5f));
+            if (Glass::SegmentedButton(option, on)) on = !on;
+            ImGui::PopStyleVar();
+            ImGui::SetItemTooltip(canHex ? "The value is typed in hex" : "Match upper and lower case");
+        }
+        ImGui::PopStyleVar();
     }
     if (enter) (hasResults ? doNext : doFirst) = true;
 
-    ImGui::Spacing();
+    // The step you'd take next is the wide accent button; it stays in the same place for every scan.
+    ImGui::Dummy(ImVec2(0, Px(1)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, Px(6)));
+    if (!hasResults)
+    {
+        if (Glass::AccentButton(ICON_SEARCH "  First Scan", ImVec2(fullW, 0))) doFirst = true;
+    }
+    else
+    {
+        // The two side buttons lose their words when the panel is narrow.
+        const char* newLabel = wide ? ICON_REFRESH "  New Scan" : ICON_REFRESH "##new";
+        const char* undoLabel = wide ? ICON_UNDO "  Undo" : ICON_UNDO "##undo";
+        const float newW = ImGui::CalcTextSize(newLabel, nullptr, true).x + style.FramePadding.x * 2;
+        const float undoW = ImGui::CalcTextSize(undoLabel, nullptr, true).x + style.FramePadding.x * 2;
+        if (Glass::AccentButton(ICON_FORWARD "  Next Scan", ImVec2(fullW - newW - undoW - style.ItemSpacing.x * 2, 0))) doNext = true;
+        ImGui::SameLine();
+        if (ImGui::Button(newLabel, ImVec2(newW, 0)))
+        {
+            m_scanner.Reset();
+            m_resSel.Clear();
+            if (!CompareAllowed(m_opts.compare, m_opts.type, true)) m_opts.compare = ScanCompare::Exact;
+            hasResults = false;
+        }
+        ImGui::SetItemTooltip("Drop these results and start over");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!m_scanner.CanUndo());
+        if (ImGui::Button(undoLabel, ImVec2(undoW, 0))) { m_scanner.Undo(); m_resSel.Clear(); }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Back to the results before the last scan");
+    }
+    ImGui::PopStyleVar();
+    ImGui::EndDisabled(); // !attached || busy
+
+    if (busy)
+    {
+        char overlay[64];
+        snprintf(overlay, sizeof(overlay), "Scanning %.0f%%", m_scanner.Progress() * 100.f);
+        ImGui::ProgressBar(m_scanner.Progress(), ImVec2(-Px(80), 0), overlay);
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(-FLT_MIN, 0))) m_scanner.Cancel();
+    }
+    else if (hasResults)
+    {
+        // The count is what you watch from scan to scan: big, with how it came about beside it.
+        const ScanState& st = m_scanner.State();
+        ImFont* title = Glass::GetFonts().title ? Glass::GetFonts().title : ImGui::GetFont();
+        auto baseline = [] { return ImGui::GetFont()->Ascent * ImGui::GetFontSize() / ImGui::GetFont()->FontSize; };
+        const float rowY = ImGui::GetCursorPosY();
+        ImGui::PushFont(title);
+        const float big = baseline();
+        ImGui::TextColored(kColAccent, "%s", PtrCount((double)st.Count()).c_str());
+        ImGui::PopFont();
+        const float textY = rowY + IM_ROUND(big - baseline());
+        ImGui::SameLine(0, Px(6));
+        ImGui::SetCursorPosY(textY);
+        ImGui::TextUnformatted(st.Count() == 1 ? "address found" : "addresses found");
+        char info[96];
+        snprintf(info, sizeof(info), "scan #%llu, %s, %.0f ms", (unsigned long long)st.scanNumber,
+                 st.all ? "all number types" : ValueTypeName(st.type), m_scanner.LastDurationMs());
+        ImGui::SameLine(0, Px(10));
+        ImGui::SetCursorPosY(textY);
+        ImGui::TextDisabled("%s", info);
+    }
+    if (!m_scanError.empty()) ErrorText("%s", m_scanError.c_str());
+
+    ImGui::BeginDisabled(!attached || busy);
     {
         // The memory options live in Settings > Scanner; say what's in effect and link there.
         std::string what;
@@ -2726,41 +2878,25 @@ void App::DrawScanner()
         if (m_opts.requireWritable) what += ", writable only";
         if (!m_opts.includeExecutable) what += ", no executable";
         if (m_opts.fastScan && IsNumeric(m_opts.type)) what += ", aligned " + std::to_string(m_opts.alignment);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Scanning %s", what.c_str());
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Range %s - %s%s", m_rangeStart, m_rangeEnd,
-                              m_scanner.KeepUndo() ? "" : "\nUndo is off (Settings > Scanner)");
-        ImGui::SameLine();
         if (ImGui::SmallButton(ICON_SETTINGS "##scanopts"))
         {
             m_settingsPage = 3;
             m_showSettings = true;
         }
         ImGui::SetItemTooltip("Memory scan options (Settings > Scanner)");
-    }
-    ImGui::EndDisabled(); // !attached || busy
-
-    if (busy)
-    {
-        ImGui::Spacing();
-        char overlay[64];
-        snprintf(overlay, sizeof(overlay), "Scanning %.0f%%", m_scanner.Progress() * 100.f);
-        ImGui::ProgressBar(m_scanner.Progress(), ImVec2(-Px(80), 0), overlay);
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(-FLT_MIN, 0))) m_scanner.Cancel();
+        ImGui::TextDisabled("Scans %s", what.c_str());
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Range %s - %s%s", m_rangeStart, m_rangeEnd,
+                              m_scanner.KeepUndo() ? "" : "\nUndo is off (Settings > Scanner)");
     }
-    else if (hasResults)
+    ImGui::EndDisabled();
+    if (!attached)
     {
-        ImGui::Spacing();
-        const ScanState& st = m_scanner.State();
-        ImGui::TextColored(kColAccent, "Found %zu", st.Count());
+        ImGui::TextDisabled("Attach to a process first");
         ImGui::SameLine();
-        ImGui::TextDisabled("(scan #%llu, %s, %.0f ms)", (unsigned long long)st.scanNumber,
-                            st.all ? "all number types" : ValueTypeName(st.type), m_scanner.LastDurationMs());
+        Glass::KeyCap("Ctrl+O");
     }
-    if (!m_scanError.empty()) ImGui::TextColored(kColErr, "%s", m_scanError.c_str());
-    if (!attached) ImGui::TextDisabled("Attach to a process first (Ctrl+O).");
 
     if ((doFirst || doNext) && attached && !busy)
     {
@@ -2792,12 +2928,7 @@ void App::DrawResults()
     }
     if (!st.valid)
     {
-        if (!m_proc.IsOpen())
-        {
-            if (Glass::EmptyState(ICON_LIST, "No results yet", "Attach to a process, then run a First Scan.",
-                                  ICON_LINK "  Attach to process"))
-                m_openPicker = true;
-        }
+        if (!m_proc.IsOpen()) Glass::EmptyState(ICON_LIST, "No results yet", "Attach to a process, then run a First Scan.");
         else Glass::EmptyState(ICON_LIST, "No results yet", "Run a First Scan in the Scanner to find addresses.");
         ImGui::End();
         return;
@@ -2840,7 +2971,7 @@ void App::DrawResults()
 
     // Toolbar: counts plus actions on the selection.
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%zu %s", count, count == 1 ? "result" : "results");
+    Glass::Badge((PtrCount((double)count) + (count == 1 ? " result" : " results")).c_str(), kColAccent);
     if (m_scanner.DiskBytes())
         ImGui::SetItemTooltip("Results use %s of memory and %s in a temp file%s.", HumanSize(m_scanner.MemoryBytes()).c_str(),
                               HumanSize(m_scanner.DiskBytes()).c_str(),
@@ -2864,7 +2995,7 @@ void App::DrawResults()
     else
     {
         ImGui::SameLine();
-        ImGui::TextDisabled(" -  Ctrl/Shift+click to select several");
+        ImGui::TextDisabled("Double-click to save one, Ctrl or Shift+click to select several");
     }
 
     // Keyboard, while this panel has focus and no text field is being edited.
@@ -3193,12 +3324,20 @@ void App::DrawAddressList()
 {
     WatchPollResolve();
     if (!Glass::BeginPanel(kWinWatch, &m_showWatch)) return;
-    if (ImGui::Button("Add address"))
-    {
+    auto addCursor = [&] {
         WatchEntry e;
         e.expression = m_proc.IsOpen() ? m_proc.Symbolize(m_hex.Cursor()) : "0";
         m_watches.push_back(e);
+    };
+    if (m_watches.empty())
+    {
+        if (Glass::EmptyState(ICON_STAR, "No saved addresses", "Double-click a scan result to keep it here, where you can name it, edit it and freeze it.",
+                              ICON_ADD "  Add address", false))
+            addCursor();
+        ImGui::End();
+        return;
     }
+    if (ImGui::Button(ICON_ADD "  Add address")) addCursor();
     ImGui::SetItemTooltip("Adds the memory view's cursor address. Edit the address cell to change it.");
     ImGui::SameLine();
     ImGui::BeginDisabled(m_watches.empty());
@@ -3207,7 +3346,7 @@ void App::DrawAddressList()
     ImGui::SetItemTooltip(anySel ? "Add the selected entries to the cheat table (save it from there)"
                                  : "Add every entry to the cheat table (save it from there)");
     ImGui::SameLine();
-    if (ImGui::Button("Clear")) m_watches.clear();
+    if (ImGui::Button(ICON_DELETE "  Clear")) m_watches.clear();
     ImGui::EndDisabled();
     const int selCount = (int)std::count_if(m_watches.begin(), m_watches.end(), [](const WatchEntry& w) { return w.selected; });
     ImGui::SameLine();
@@ -3304,17 +3443,17 @@ void App::DrawAddressList()
                          ImGuiTableFlags_SortTristate;
     // Compact rows: tighter frame/cell padding shrinks GetFrameHeight(), which sizes every row and its widgets.
     const ImGuiStyle& st0 = ImGui::GetStyle();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st0.FramePadding.x, Px(1)));
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(st0.CellPadding.x, Px(1)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st0.FramePadding.x, Px(2)));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(st0.CellPadding.x, Px(2)));
     if (ImGui::BeginTable("##watch", 6, tf))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Freeze", ImGuiTableColumnFlags_WidthFixed, Px(56));
         ImGui::TableSetupColumn("Description", ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthStretch, 1.6f);
-        ImGui::TableSetupColumn("Resolved", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Px(130));
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableSetupColumn("Resolved", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Px(110));
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableHeadersRow();
 
         // Clicking a header sorts the list in place (once - values that change later don't reshuffle rows).

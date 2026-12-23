@@ -44,7 +44,9 @@ void App::DrawSpeedhack()
     if (m_speed.Installed()) ImGui::Text("%.2fx", m_speed.Speed());
     else ImGui::TextDisabled("1.00x (off)");
     ImGui::PopFont();
-    ImGui::TextDisabled("The game's timers (QueryPerformanceCounter, GetTickCount, timeGetTime) run at this rate.");
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("The game's timers (QueryPerformanceCounter, GetTickCount, timeGetTime) run at this rate.");
+    ImGui::PopStyleColor();
     ImGui::Spacing();
 
     ImGui::SetNextItemWidth(-FLT_MIN);

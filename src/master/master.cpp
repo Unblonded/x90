@@ -56,23 +56,7 @@ constexpr ImU32 kIcoBlue = IM_COL32(110, 178, 255, 255);
 constexpr ImU32 kIcoGray = IM_COL32(158, 166, 180, 255);
 
 // The colour that goes with each icon in menus and on buttons.
-ImU32 IconColor(const char* icon)
-{
-    struct Pair { const char* icon; ImU32 col; };
-    static const Pair pairs[] = {
-        { ICON_ADD, kIcoGreen },        { ICON_OPEN, kIcoFolder },     { ICON_FOLDER, kIcoFolder },  { ICON_FOLDER_OPEN, kIcoFolder },
-        { ICON_SAVE, kIcoBlue },        { ICON_LAYERS, kIcoBlue },     { ICON_PLAY, kIcoGreen },     { ICON_CHECK, kIcoGreen },
-        { ICON_STOP, kIcoRed },         { ICON_DELETE, kIcoRed },      { ICON_REFRESH, kIcoOrange }, { ICON_NEEDLE, kIcoTeal },
-        { ICON_SETTINGS, kIcoGray },    { ICON_SEARCH, kIcoBlue },     { ICON_CODE, kIcoSource },    { ICON_PAGE, kIcoHeader },
-        { ICON_MONITOR, kIcoTeal },     { ICON_LOG, kIcoGray },        { ICON_EYE, kIcoSolution },   { ICON_EDIT, kIcoOrange },
-        { ICON_COPY, kIcoGray },        { ICON_PACKAGE, kIcoProject }, { ICON_LIST, kIcoSolution },  { ICON_WARNING, kIcoOrange },
-        { ICON_ERROR, kIcoRed },        { ICON_FLASH, kIcoOrange },    { ICON_SLIDERS, kIcoTeal },   { ICON_DOC, kIcoText },
-        { ICON_ARROW_UP, kIcoBlue },    { ICON_WIN_CLOSE, kIcoGray },
-    };
-    for (const Pair& pr : pairs)
-        if (!strcmp(pr.icon, icon)) return pr.col;
-    return kIcoGray;
-}
+ImU32 IconColor(const char* icon) { return Glass::IconColor(icon); }
 
 // A file's icon and colour, by its extension.
 void FileIcon(const std::string& path, const char*& icon, ImU32& col)
@@ -467,6 +451,17 @@ void MasterApp::Log(const std::string& s)
 void MasterApp::LoadPrefs()
 {
     std::string text;
+    // The accent colour is x90's (its Settings > Appearance).
+    if (ReadTextFile(DataPath(L"config.ini"), text))
+    {
+        auto value = [&](const char* key, int other) {
+            const size_t at = text.find(std::string("\n") + key + "=");
+            return at == std::string::npos ? other : atoi(text.c_str() + at + strlen(key) + 2);
+        };
+        Glass::SetAccent(value("Accent", 0));
+        Glass::SetIconColors(value("IconColors", 1) != 0);
+    }
+    text.clear();
     if (!ReadTextFile(DataPath(L"master.ini"), text)) return;
     std::istringstream in(text);
     std::string line;
@@ -1599,7 +1594,7 @@ void MasterApp::Frame()
     Glass::PrepareMain();
     Shortcuts();
 
-    const ImGuiID dock = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), (ImGuiDockNodeFlags)ImGuiDockNodeFlags_NoCloseButton);
+    const ImGuiID dock = Glass::DockSpace();
     if (!m_layoutInit)
     {
         m_layoutInit = true;
@@ -1753,8 +1748,11 @@ void MasterApp::Shortcuts()
 
 void MasterApp::DrawMenuBar()
 {
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, (Px(33) - ImGui::GetFontSize()) * 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, (Px(36) - ImGui::GetFontSize()) * 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.f); // straight on the backdrop, without an edge line
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
     const bool barOpen = ImGui::BeginMainMenuBar();
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     if (!barOpen) return;
 
@@ -1767,7 +1765,6 @@ void MasterApp::DrawMenuBar()
     cap.barMax = barMax;
     cap.blocked = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || (g.HoveredWindow && g.HoveredWindow != ImGui::GetCurrentWindow());
     ImDrawList* bar = ImGui::GetWindowDrawList();
-    bar->AddLine(ImVec2(barMin.x, barMax.y - 1), ImVec2(barMax.x, barMax.y - 1), IM_COL32(255, 255, 255, 18));
     const float logo = IM_ROUND(Px(22));
     Glass::AsmLogo(bar, ImVec2(IM_ROUND(barMin.x + Px(12)), IM_ROUND(barMin.y + (barMax.y - barMin.y - logo) * 0.5f)), logo, m_mono);
     ImGui::SetCursorPosX(Px(12) + logo + Px(10));
@@ -1994,15 +1991,15 @@ void MasterApp::DrawToolbar()
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Px(6), Px(4)));
     const float h = ImGui::GetFrameHeight() + Px(6);
+    ImGui::SetNextWindowBgAlpha(0.f); // straight on the backdrop, without an edge line
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
     const bool open = ImGui::BeginViewportSideBar("##toolbar", ImGui::GetMainViewport(), ImGuiDir_Up, h, flags);
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar();
     if (!open) { ImGui::End(); return; }
     if (ImGui::BeginMenuBar())
     {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImVec2 wp = ImGui::GetWindowPos();
-        dl->AddLine(ImVec2(wp.x, wp.y + ImGui::GetWindowHeight() - 1), ImVec2(wp.x + ImGui::GetWindowWidth(), wp.y + ImGui::GetWindowHeight() - 1),
-                    IM_COL32(255, 255, 255, 14));
         const bool p = m_haveProject;
         DWORD pid;
         bool loaded;
@@ -2016,7 +2013,9 @@ void MasterApp::DrawToolbar()
         auto tool = [&](const char* icon, const char* tip, bool enabled) {
             ImGui::BeginDisabled(!enabled);
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IconColor(icon)));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
             const bool r = ImGui::Button(icon);
+            ImGui::PopStyleVar();
             ImGui::PopStyleColor();
             ImGui::EndDisabled();
             ImGui::SetItemTooltip("%s", tip);
@@ -2098,13 +2097,13 @@ void MasterApp::DrawStatusBar()
         pid = m_targetPid;
         loaded = m_loadedHere.size();
     }
-    // Coloured like Visual Studio's: blue, orange while the DLL runs in the game (VS: debugging), red after
-    // a failed build, purple while building.
+    // Coloured like Visual Studio's: the accent colour, orange while the DLL runs in the game (VS: debugging),
+    // red after a failed build, purple while building.
     const bool live = m_haveProject && pid && loaded;
     const ImVec4 barCol = live                             ? ImVec4(0.72f, 0.33f, 0.06f, 1.f)
                           : m_building                     ? ImVec4(0.40f, 0.22f, 0.62f, 1.f)
                           : m_buildState == "Build failed" ? ImVec4(0.62f, 0.16f, 0.16f, 1.f)
-                                                           : ImVec4(0.00f, 0.40f, 0.70f, 1.f);
+                                                           : ImVec4(Glass::kAccent.x * 0.52f, Glass::kAccent.y * 0.52f, Glass::kAccent.z * 0.52f, 1.f);
     ImGui::PushStyleColor(ImGuiCol_MenuBarBg, barCol);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, barCol);
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
@@ -2114,8 +2113,6 @@ void MasterApp::DrawStatusBar()
     if (ImGui::BeginMenuBar())
     {
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        const ImVec2 wp = ImGui::GetWindowPos();
-        dl->AddLine(wp, ImVec2(wp.x + ImGui::GetWindowWidth(), wp.y), IM_COL32(255, 255, 255, 18));
         std::string why;
         if (m_building)
         {
@@ -2139,7 +2136,7 @@ void MasterApp::DrawStatusBar()
         if (m_active >= 0 && m_active < (int)m_tabs.size() && Glass::CodeEditorCaret(("##ed" + m_tabs[m_active]->path).c_str(), ln, ch))
             right += "        Ln " + std::to_string(ln) + "    Ch " + std::to_string(ch);
         const float w = ImGui::CalcTextSize(right.c_str()).x;
-        ImGui::SameLine(ImGui::GetWindowWidth() - w - Px(16));
+        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - w - Px(16));
         ImGui::TextUnformatted(right.c_str());
         ImGui::EndMenuBar();
     }
@@ -2153,7 +2150,7 @@ void MasterApp::DrawStartPage()
     // Visual Studio's start window: recent projects on the left, ways to begin on the right.
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float w = std::min(avail.x - Px(40), Px(980));
-    ImGui::SetCursorPos(ImVec2(std::max(Px(20), (avail.x - w) * 0.5f), Px(30)));
+    ImGui::SetCursorPos(ImVec2(std::max(Px(20), (avail.x - w) * 0.5f), ImGui::GetCursorPosY() + Px(26)));
     ImGui::BeginGroup();
     ImFont* title = Glass::GetFonts().title;
     if (title) ImGui::PushFont(title);
@@ -2505,7 +2502,9 @@ namespace
 bool ColorSmallButton(const char* icon)
 {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IconColor(icon)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
     const bool r = ImGui::SmallButton(icon);
+    ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     return r;
 }
@@ -2799,13 +2798,14 @@ void MasterApp::DrawEditor()
                 // The file's icon in its colour, where the label's leading spaces leave room for it.
                 static ImVec2 lastTab(-1, -1);
                 const ImVec2 mn = ImGui::GetItemRectMin();
+                const float iconY = mn.y + IM_ROUND((ImGui::GetItemRectSize().y - ImGui::GetTextLineHeight()) * 0.5f);
                 if (i == 0) lastTab = ImVec2(-1, -1);
                 if (mn.x != lastTab.x || mn.y != lastTab.y)
                 {
                     const char* icon;
                     ImU32 col;
                     FileIcon(t.path, icon, col);
-                    ImGui::GetWindowDrawList()->AddText(ImVec2(mn.x + ImGui::GetStyle().FramePadding.x, mn.y + ImGui::GetStyle().FramePadding.y), col, icon);
+                    ImGui::GetWindowDrawList()->AddText(ImVec2(mn.x + ImGui::GetStyle().FramePadding.x, iconY), col, icon);
                     lastTab = mn;
                 }
             }

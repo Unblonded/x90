@@ -7,16 +7,39 @@
 #include <string>
 #include <vector>
 
-// Monochrome look: a near-black field with faint drifting grey light behind the interface,
-// and hairline rims plus a subtle top sheen on every panel.
+// The look: a near-black glass field with every panel as a rounded card on top of it. Text boxes are
+// darker than their card, buttons lighter, and one accent colour marks what is active or comes next.
 namespace Glass
 {
-// Monochrome: near-black ink plus neutral greys up to off-white, in three strengths.
-// Shared by the theme and custom-drawn widgets.
-inline const ImVec4 kInk(0.045f, 0.045f, 0.050f, 1.0f);
-inline const ImVec4 kAccent(0.86f, 0.86f, 0.87f, 1.0f);
-inline const ImVec4 kAccentHi(0.97f, 0.97f, 0.97f, 1.0f);
-inline const ImVec4 kAccentDeep(0.52f, 0.52f, 0.54f, 1.0f);
+// Text drawn on top of the accent colour.
+inline const ImVec4 kInk(0.045f, 0.050f, 0.063f, 1.0f);
+// The accent colour in three strengths. Written by SetAccent only.
+inline ImVec4 kAccent(0.36f, 0.62f, 1.00f, 1.0f);
+inline ImVec4 kAccentHi(0.58f, 0.75f, 1.00f, 1.0f);  // lighter: accent-coloured text
+inline ImVec4 kAccentDeep(0.26f, 0.45f, 0.72f, 1.0f); // darker: pressed
+
+// Accent presets (Settings > Appearance). The last one is grey: no colour at all.
+struct AccentPreset
+{
+    const char* name;
+    ImVec4 color;
+};
+inline const AccentPreset kAccents[] = {
+    { "Azure", ImVec4(0.36f, 0.62f, 1.00f, 1.f) }, { "Violet", ImVec4(0.61f, 0.53f, 1.00f, 1.f) },
+    { "Mint", ImVec4(0.28f, 0.83f, 0.64f, 1.f) },  { "Amber", ImVec4(0.96f, 0.70f, 0.30f, 1.f) },
+    { "Rose", ImVec4(0.97f, 0.45f, 0.56f, 1.f) },  { "Mono", ImVec4(0.86f, 0.86f, 0.87f, 1.f) },
+};
+inline constexpr int kAccentCount = 6, kAccentMono = 5;
+// Switches the whole interface to a preset. Cheap when it is already the current one: call it every frame.
+void SetAccent(int preset);
+// The theme's colours for the current accent (sizes are main.cpp's ApplyTheme).
+void ApplyPalette(ImGuiStyle& style);
+
+// Icons mixed into plain text ("ICON_SAVE  Save") are drawn in a colour of their own (on by default,
+// never with the Mono accent). Text in any other colour keeps its icon in that colour.
+void SetIconColors(bool on);
+// The colour that goes with an icon (icons.h).
+ImU32 IconColor(const char* icon);
 
 // Soft radial falloff: `col` at the centre easing out to transparent at `radius`.
 void Glow(ImDrawList* dl, ImVec2 center, float radius, ImVec4 col);
@@ -48,6 +71,8 @@ float FontPx(const ImFont* font);
 
 // Call once per frame before any windows are submitted.
 void DrawBackdrop();
+// The dockspace: fills the main window between the title and status bars, with a margin around the cards.
+ImGuiID DockSpace();
 // Call after every window has been submitted, before ImGui::Render().
 void DecorateWindows();
 
@@ -64,15 +89,21 @@ Fonts& GetFonts();
 // tile, `size` square. Pass the monospace font.
 void AsmLogo(ImDrawList* dl, ImVec2 p0, float size, ImFont* mono);
 
-// Filled off-white button for a panel's primary action. Honours BeginDisabled().
+// Filled button in the accent colour, for a panel's primary action. Honours BeginDisabled().
 bool AccentButton(const char* label, const ImVec2& size = ImVec2(0, 0));
+
+// A small rounded tag in line with text: `text` in `col` on a faint fill of the same colour.
+void Badge(const char* text, const ImVec4& col);
+// A keyboard shortcut drawn as a key cap, in line with text.
+void KeyCap(const char* text);
 
 // One side of a two-or-more-way switch: lit while `on`. Place the parts with SameLine(0, 0).
 bool SegmentedButton(const char* label, bool on);
 
 // Centred placeholder for a panel with nothing to show: icon badge, title, hint and an
-// optional call-to-action button. Fills the remaining content region; returns true when clicked.
-bool EmptyState(const char* icon, const char* title, const char* hint, const char* action = nullptr);
+// optional button (in the accent colour when `primary`). Fills the remaining content region; returns true
+// when clicked.
+bool EmptyState(const char* icon, const char* title, const char* hint, const char* action = nullptr, bool primary = true);
 
 // "Save / Discard / Cancel" row for an unsaved-changes prompt (inside a popup). Closes the popup on a
 // choice and returns it; Esc counts as Cancel.

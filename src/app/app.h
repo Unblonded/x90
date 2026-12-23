@@ -209,6 +209,7 @@ private:
     bool m_hideInaccessible = true;
     bool m_procAppsOnly = true;                      // attach list: only processes with a window
     std::map<std::string, ImTextureID> m_procIcons;  // exe path -> its icon (0 = has none)
+    ImTextureID ProcIcon(const std::string& path);   // from m_procIcons, loaded the first time
 
     // Scanner UI
     ScanOptions m_opts;
@@ -911,6 +912,8 @@ private:
     int m_reattachDelayMs = 1500;  // wait this long after it starts before attaching
     int m_injectTimeoutSec = 30;   // give up on an injection after this long
     int m_uiZoom = 100;            // percent, on top of the monitor's DPI scale
+    int m_accent = 0;              // Glass::kAccents
+    bool m_iconColors = true;      // icons in menus, tabs and buttons in colour (Glass::SetIconColors)
     bool m_smoothScroll = true;    // wheel notches glide (Glass::SmoothWheel)
     bool m_showSettings = false;
     int m_settingsPage = 0;

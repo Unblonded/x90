@@ -410,119 +410,48 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
-// Monochrome theme: near-opaque charcoal panes, hairline borders, flat inputs, tight
-// rounding and a neutral grey-to-white palette with white as the only accent.
+// The theme's shapes and spacing. Its colours are Glass::ApplyPalette (they follow the accent colour).
 static void ApplyTheme(float scale)
 {
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark();
 
     // Shape
-    s.WindowRounding = 8.f;
-    s.ChildRounding = 6.f;
-    s.FrameRounding = 5.f;
-    s.PopupRounding = 7.f;
+    s.WindowRounding = 10.f;
+    s.ChildRounding = 8.f;
+    s.FrameRounding = 6.f;
+    s.PopupRounding = 9.f;
     s.ScrollbarRounding = 6.f;
     s.GrabRounding = 4.f;
-    s.TabRounding = 5.f;
+    s.TabRounding = 6.f;
 
     // Spacing
     s.WindowPadding = ImVec2(14, 12);
-    s.FramePadding = ImVec2(9, 3);   // frame height = text + 6: compact checkboxes, buttons and inputs
+    s.FramePadding = ImVec2(10, 4);  // frame height = text + 8
     s.ItemSpacing = ImVec2(9, 6);
     s.ItemInnerSpacing = ImVec2(7, 5);
     s.CellPadding = ImVec2(7, 4);
     s.IndentSpacing = 22.f;
-    s.ScrollbarSize = 11.f;
+    s.ScrollbarSize = 10.f;
     s.GrabMinSize = 11.f;
 
-    // Borders - hairlines that catch the light like a glass edge.
+    // Borders - hairlines.
     s.WindowBorderSize = 1.f;
     s.ChildBorderSize = 1.f;
     s.FrameBorderSize = 1.f;
     s.PopupBorderSize = 1.f;
     s.TabBorderSize = 0.f;
     s.TabBarBorderSize = 1.f;
-    s.TabBarOverlineSize = 2.f;
     s.SeparatorTextBorderSize = 1.f;
-    s.DockingSeparatorSize = 3.f; // thin gaps between docked panes
+    s.SeparatorTextPadding = ImVec2(0.f, 4.f); // the heading starts at the left edge, its line follows
+    s.DockingSeparatorSize = 7.f; // the gap between docked cards (and round them, see Glass::DockSpace)
 
     // Alignment
     s.WindowTitleAlign = ImVec2(0.0f, 0.5f);
     s.WindowMenuButtonPosition = ImGuiDir_None;
     s.ButtonTextAlign = ImVec2(0.5f, 0.5f);
 
-    // Palette ------------------------------------------------------------
-    auto rgb = [](int r, int g, int b, float a = 1.f) {
-        return ImVec4(r / 255.f, g / 255.f, b / 255.f, a);
-    };
-    auto white = [](float a) { return ImVec4(1, 1, 1, a); };
-    auto A = [](ImVec4 col, float a) { col.w = a; return col; };
-    const ImVec4 tint    = rgb(17, 17, 18);     // pane colour: neutral charcoal
-    const ImVec4 text    = rgb(232, 232, 232);
-    const ImVec4 textDim = rgb(128, 128, 132);
-    const ImVec4 accent  = Glass::kAccent;
-    const ImVec4 accentHi= Glass::kAccentHi;
-    const ImVec4 deep    = Glass::kAccentDeep;
-
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_Text] = text;
-    c[ImGuiCol_TextDisabled] = textDim;
-    c[ImGuiCol_WindowBg] = A(tint, 0.90f);
-    c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = rgb(22, 22, 23, 0.97f);
-    c[ImGuiCol_Border] = white(0.08f);
-    c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_FrameBg] = white(0.045f);
-    c[ImGuiCol_FrameBgHovered] = white(0.075f);
-    c[ImGuiCol_FrameBgActive] = white(0.10f);
-    c[ImGuiCol_TitleBg] = A(tint, 0.60f);
-    c[ImGuiCol_TitleBgActive] = A(tint, 0.80f);
-    c[ImGuiCol_TitleBgCollapsed] = A(tint, 0.35f);
-    c[ImGuiCol_MenuBarBg] = A(tint, 0.85f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ScrollbarGrab] = white(0.12f);
-    c[ImGuiCol_ScrollbarGrabHovered] = white(0.22f);
-    c[ImGuiCol_ScrollbarGrabActive] = white(0.40f);
-    c[ImGuiCol_CheckMark] = accentHi;
-    c[ImGuiCol_SliderGrab] = accent;
-    c[ImGuiCol_SliderGrabActive] = accentHi;
-    c[ImGuiCol_Button] = white(0.07f);
-    c[ImGuiCol_ButtonHovered] = white(0.13f);
-    c[ImGuiCol_ButtonActive] = white(0.18f);
-    c[ImGuiCol_Header] = white(0.10f);
-    c[ImGuiCol_HeaderHovered] = white(0.14f);
-    c[ImGuiCol_HeaderActive] = white(0.18f);
-    c[ImGuiCol_Separator] = white(0.09f);
-    c[ImGuiCol_SeparatorHovered] = white(0.35f);
-    c[ImGuiCol_SeparatorActive] = white(0.6f);
-    c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ResizeGripHovered] = A(accent, 0.5f);
-    c[ImGuiCol_ResizeGripActive] = A(accent, 0.8f);
-    c[ImGuiCol_Tab] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TabHovered] = white(0.10f);
-    c[ImGuiCol_TabSelected] = white(0.08f);
-    c[ImGuiCol_TabSelectedOverline] = accentHi;
-    c[ImGuiCol_TabDimmed] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TabDimmedSelected] = white(0.05f);
-    c[ImGuiCol_TabDimmedSelectedOverline] = white(0.25f);
-    c[ImGuiCol_DockingPreview] = white(0.20f);
-    c[ImGuiCol_DockingEmptyBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TableHeaderBg] = white(0.04f);
-    c[ImGuiCol_TableBorderStrong] = white(0.09f);
-    c[ImGuiCol_TableBorderLight] = white(0.05f);
-    c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TableRowBgAlt] = white(0.018f);
-    c[ImGuiCol_TextLink] = accentHi;
-    c[ImGuiCol_TextSelectedBg] = white(0.22f);
-    c[ImGuiCol_DragDropTarget] = accentHi;
-    c[ImGuiCol_PlotHistogram] = accent;
-    c[ImGuiCol_PlotHistogramHovered] = accentHi;
-    c[ImGuiCol_PlotLines] = accentHi;
-    c[ImGuiCol_NavCursor] = accent;
-    c[ImGuiCol_NavWindowingHighlight] = accentHi;
-    c[ImGuiCol_NavWindowingDimBg] = rgb(0, 0, 0, 0.50f);
-    c[ImGuiCol_ModalWindowDimBg] = rgb(0, 0, 0, 0.50f);
+    Glass::ApplyPalette(s);
 
     // Tab close buttons appear on hover only; keeps the tab strips calm.
     s.TabCloseButtonMinWidthSelected = 0.f;
@@ -851,8 +780,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 
     // Glass: a premultiplied, partly transparent tint over the acrylic. Otherwise opaque.
     const float glassAlpha = 0.80f;
-    static const float clearGlass[4] = { 0.030f * glassAlpha, 0.030f * glassAlpha, 0.033f * glassAlpha, glassAlpha };
-    static const float clearSolid[4] = { 0.030f, 0.030f, 0.033f, 1.f };
+    static const float clearGlass[4] = { 0.030f * glassAlpha, 0.033f * glassAlpha, 0.042f * glassAlpha, glassAlpha };
+    static const float clearSolid[4] = { 0.030f, 0.033f, 0.042f, 1.f };
     g_clear = g_glass ? clearGlass : clearSolid;
     bool done = false;
     while (!done)

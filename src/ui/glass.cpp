@@ -1,5 +1,6 @@
 #include "ui/glass.h"
 
+#include "ui/icons.h"
 #include "ui/syntax.h"
 #include "imgui_internal.h"
 #include "misc/cpp/imgui_stdlib.h"
@@ -31,20 +32,6 @@ void SpecularLine(ImDrawList* dl, float x0, float x1, float y, ImU32 mid)
     dl->AddRectFilledMultiColor(ImVec2(x1 - q, y), ImVec2(x1, y + 1), mid, clear, clear, mid);
 }
 
-// Light catching the top of the pane. Drawn as stacked bands rather than a
-// multi-colour rect so it respects the window's rounded corners.
-void Sheen(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float height, float alpha)
-{
-    const int bands = 10;
-    height = ImMin(height, p1.y - p0.y);
-    for (int i = 0; i < bands; i++)
-    {
-        float y = p0.y + height * i / bands;
-        dl->AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, p0.y + height), IM_COL32(255, 255, 255, (int)(255 * alpha / bands)),
-                          rounding, ImDrawFlags_RoundCornersTop);
-    }
-}
-
 // Soft outer halo around a rounded rect: concentric outlines fading out over `spread` pixels.
 void Halo(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, ImVec4 col, float spread)
 {
@@ -58,19 +45,80 @@ void Halo(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, ImVec4 col, floa
     }
 }
 
-void DecoratePane(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, bool focused, bool drawBorder)
+// A card's outline: a hairline all round (in the accent colour on the focused one), with a little light
+// catching its top edge.
+void DecoratePane(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, bool focused)
 {
     dl->PushClipRect(p0, p1, false);
-    Sheen(dl, p0, p1, rounding, ImGui::GetFontSize() * 2.4f, 0.025f);
-    if (drawBorder)
-        dl->AddRect(ImVec2(p0.x + 0.5f, p0.y + 0.5f), ImVec2(p1.x - 0.5f, p1.y - 0.5f), IM_COL32(255, 255, 255, 20), rounding);
-    // Specular rim: brighter, accent-tinted on the focused pane.
-    float inset = ImMax(rounding, 1.f);
-    ImU32 rim = focused ? Col(Glass::kAccentHi, 0.55f) : IM_COL32(255, 255, 255, 34);
-    SpecularLine(dl, p0.x + inset, p1.x - inset, p0.y + 0.5f, rim);
-    // Faint secondary reflection along the bottom edge.
-    SpecularLine(dl, p0.x + inset * 2, p1.x - inset * 2, p1.y - 1.5f, IM_COL32(255, 255, 255, 8));
+    const ImVec2 a(p0.x + 0.5f, p0.y + 0.5f), b(p1.x - 0.5f, p1.y - 0.5f);
+    dl->AddRect(a, b, focused ? Col(Glass::kAccent, 0.38f) : IM_COL32(255, 255, 255, 18), rounding);
+    const float inset = ImMax(rounding, 1.f);
+    SpecularLine(dl, p0.x + inset, p1.x - inset, p0.y + 0.5f, focused ? Col(Glass::kAccentHi, 0.60f) : IM_COL32(255, 255, 255, 30));
     dl->PopClipRect();
+}
+
+// A soft shadow around a floating window, so it lifts off whatever is under it. Only drawn outside the
+// window's own rect, so it can go in at the end of the window's draw list.
+void Shadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, ImVec2 clip0, ImVec2 clip1)
+{
+    dl->PushClipRect(clip0, clip1, false);
+    Halo(dl, p0, p1, rounding, ImVec4(0, 0, 0, 0.42f), ImGui::GetFontSize() * 1.1f);
+    dl->PopClipRect();
+}
+
+// Icon colours. 0 = the accent colour.
+constexpr ImU32 kHueBlue = IM_COL32(106, 174, 255, 255);
+constexpr ImU32 kHuePurple = IM_COL32(184, 148, 252, 255);
+constexpr ImU32 kHueGold = IM_COL32(240, 194, 100, 255);
+constexpr ImU32 kHueGreen = IM_COL32(98, 208, 142, 255);
+constexpr ImU32 kHueRed = IM_COL32(246, 116, 112, 255);
+constexpr ImU32 kHueOrange = IM_COL32(246, 160, 92, 255);
+constexpr ImU32 kHueTeal = IM_COL32(80, 208, 198, 255);
+constexpr ImU32 kHueGrey = IM_COL32(158, 167, 184, 255);
+
+unsigned int IconCp(const char* icon)
+{
+    unsigned int c = 0;
+    ImTextCharFromUtf8(&c, icon, nullptr);
+    return c;
+}
+
+// One meaning per colour: gold for things you keep, green to start or add, red to stop or remove, orange
+// for changes and warnings, teal for the game's memory and tools that act on it, purple for lists and views.
+const std::unordered_map<unsigned int, ImU32>& IconHues()
+{
+    static const std::unordered_map<unsigned int, ImU32> hues = [] {
+        std::unordered_map<unsigned int, ImU32> m;
+        auto put = [&m](ImU32 col, std::initializer_list<const char*> icons) {
+            for (const char* i : icons) m[IconCp(i)] = col;
+        };
+        put(0, { ICON_SEARCH, ICON_LINK, ICON_FORWARD });
+        put(kHueBlue, { ICON_CODE, ICON_SAVE, ICON_LAYERS, ICON_ARROW_UP, ICON_ARROW_DOWN, ICON_INFO, ICON_CALC });
+        put(kHuePurple, { ICON_LIST, ICON_PUZZLE, ICON_PAGE, ICON_EYE, ICON_BOOKS, ICON_TEXT, ICON_PACKAGE });
+        put(kHueGold, { ICON_STAR, ICON_PIN, ICON_FOLDER, ICON_FOLDER_OPEN, ICON_OPEN, ICON_BOOKMARK, ICON_KEYBOARD });
+        put(kHueGreen, { ICON_PLAY, ICON_CHECK, ICON_ADD, ICON_GRID, ICON_SHIELD_FILL });
+        put(kHueRed, { ICON_DELETE, ICON_STOP, ICON_ERROR, ICON_BREAKPOINT });
+        put(kHueOrange, { ICON_REFRESH, ICON_UNDO, ICON_EDIT, ICON_FLASH, ICON_WARNING, ICON_PULSE, ICON_PAUSE });
+        put(kHueTeal, { ICON_CHIP, ICON_NEEDLE, ICON_MONITOR, ICON_SLIDERS, ICON_GLOBE, ICON_SPEED, ICON_CHART, ICON_POINTER,
+                        ICON_FINGERPRINT, ICON_FILTER });
+        put(kHueGrey, { ICON_SETTINGS, ICON_COPY, ICON_LOG, ICON_DOC, ICON_HELP, ICON_LOCK, ICON_SHIELD });
+        return m;
+    }();
+    return hues;
+}
+
+int g_accent = 0;
+bool g_iconColors = true;
+ImU32 g_textRgb = 0; // the theme's text colour, without its alpha
+
+// ImGuiLook::IconTint: only text in the theme's plain colour gets coloured icons.
+ImU32 TintIcon(unsigned int cp, ImU32 col)
+{
+    if (!g_iconColors || g_accent == Glass::kAccentMono || (col & ~IM_COL32_A_MASK) != g_textRgb) return col;
+    const auto it = IconHues().find(cp);
+    if (it == IconHues().end()) return col;
+    const ImU32 hue = it->second ? it->second : ImGui::ColorConvertFloat4ToU32(Glass::kAccent);
+    return (hue & ~IM_COL32_A_MASK) | (col & IM_COL32_A_MASK);
 }
 } // namespace
 
@@ -121,14 +169,130 @@ void Glow(ImDrawList* dl, ImVec2 center, float radius, ImVec4 col)
     }
 }
 
+void ApplyPalette(ImGuiStyle& s)
+{
+    // Surfaces are a cool charcoal; with the grey accent they are neutral too.
+    const bool mono = g_accent == kAccentMono;
+    auto rgb = [mono](int r, int g, int b, float a = 1.f) {
+        if (mono) r = g = b = (r + g + b) / 3;
+        return ImVec4(r / 255.f, g / 255.f, b / 255.f, a);
+    };
+    auto white = [](float a) { return ImVec4(1, 1, 1, a); };
+    auto A = [](ImVec4 col, float a) { col.w = a; return col; };
+    const ImVec4 none(0, 0, 0, 0), accent = kAccent, hi = kAccentHi;
+    const ImVec4 pane = rgb(20, 22, 27, 0.96f), head = rgb(26, 28, 35, 0.96f);
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text] = rgb(229, 232, 239);
+    c[ImGuiCol_TextDisabled] = rgb(133, 140, 155);
+    c[ImGuiCol_WindowBg] = pane;
+    c[ImGuiCol_ChildBg] = none;
+    c[ImGuiCol_PopupBg] = rgb(28, 30, 38, 0.985f);
+    c[ImGuiCol_Border] = white(0.085f);
+    c[ImGuiCol_BorderShadow] = none;
+    c[ImGuiCol_FrameBg] = rgb(12, 13, 17, 0.90f);          // text boxes sit in the card
+    c[ImGuiCol_FrameBgHovered] = rgb(16, 18, 23, 0.95f);
+    c[ImGuiCol_FrameBgActive] = rgb(13, 14, 18, 1.f);
+    c[ImGuiCol_TitleBg] = head;
+    c[ImGuiCol_TitleBgActive] = head;
+    c[ImGuiCol_TitleBgCollapsed] = A(head, 0.80f);
+    c[ImGuiCol_MenuBarBg] = none;
+    c[ImGuiCol_ScrollbarBg] = none;
+    c[ImGuiCol_ScrollbarGrab] = white(0.13f);
+    c[ImGuiCol_ScrollbarGrabHovered] = white(0.24f);
+    c[ImGuiCol_ScrollbarGrabActive] = A(accent, 0.75f);
+    c[ImGuiCol_CheckMark] = accent;
+    c[ImGuiCol_SliderGrab] = accent;
+    c[ImGuiCol_SliderGrabActive] = hi;
+    c[ImGuiCol_Button] = white(0.072f);                    // buttons stand on it
+    c[ImGuiCol_ButtonHovered] = white(0.125f);
+    c[ImGuiCol_ButtonActive] = white(0.18f);
+    c[ImGuiCol_Header] = A(accent, 0.20f);
+    c[ImGuiCol_HeaderHovered] = A(accent, 0.15f);
+    c[ImGuiCol_HeaderActive] = A(accent, 0.28f);
+    c[ImGuiCol_Separator] = white(0.085f);
+    c[ImGuiCol_SeparatorHovered] = A(accent, 0.70f);
+    c[ImGuiCol_SeparatorActive] = accent;
+    c[ImGuiCol_ResizeGrip] = none;
+    c[ImGuiCol_ResizeGripHovered] = A(accent, 0.50f);
+    c[ImGuiCol_ResizeGripActive] = A(accent, 0.80f);
+    c[ImGuiCol_Tab] = none;
+    c[ImGuiCol_TabHovered] = white(0.075f);
+    c[ImGuiCol_TabSelected] = A(accent, 0.20f);
+    c[ImGuiCol_TabSelectedOverline] = none;
+    c[ImGuiCol_TabDimmed] = none;
+    c[ImGuiCol_TabDimmedSelected] = white(0.075f);
+    c[ImGuiCol_TabDimmedSelectedOverline] = none;
+    c[ImGuiCol_DockingPreview] = A(accent, 0.35f);
+    c[ImGuiCol_DockingEmptyBg] = none;
+    c[ImGuiCol_TableHeaderBg] = white(0.040f);
+    c[ImGuiCol_TableBorderStrong] = white(0.075f);
+    c[ImGuiCol_TableBorderLight] = white(0.032f);
+    c[ImGuiCol_TableRowBg] = none;
+    c[ImGuiCol_TableRowBgAlt] = white(0.018f);
+    c[ImGuiCol_TextLink] = hi;
+    c[ImGuiCol_TextSelectedBg] = A(accent, 0.35f);
+    c[ImGuiCol_DragDropTarget] = hi;
+    c[ImGuiCol_PlotHistogram] = accent;
+    c[ImGuiCol_PlotHistogramHovered] = hi;
+    c[ImGuiCol_PlotLines] = hi;
+    c[ImGuiCol_NavCursor] = A(accent, 0.80f);
+    c[ImGuiCol_NavWindowingHighlight] = hi;
+    c[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.50f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.55f);
+
+    g_textRgb = ImGui::ColorConvertFloat4ToU32(c[ImGuiCol_Text]) & ~IM_COL32_A_MASK;
+    GImGuiLook.On = true;
+    GImGuiLook.Ink = ImGui::ColorConvertFloat4ToU32(kInk);
+    GImGuiLook.IconTint = TintIcon;
+}
+
+void SetIconColors(bool on)
+{
+    g_iconColors = on;
+}
+
+ImU32 IconColor(const char* icon)
+{
+    const auto it = IconHues().find(IconCp(icon));
+    if (it == IconHues().end()) return kHueGrey;
+    return it->second ? it->second : ImGui::ColorConvertFloat4ToU32(kAccent);
+}
+
 static void DrawBackdrop(ImGuiViewport* vp)
 {
-    ImDrawList* dl = ImGui::GetBackgroundDrawList(vp);
-    const ImVec2 p0 = vp->Pos, sz = vp->Size;
+    // One flat, dark wash over the acrylic: no gradient, so nothing to band and nothing that moves.
+    const bool mono = g_accent == kAccentMono;
+    ImGui::GetBackgroundDrawList(vp)->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
+                                                    mono ? IM_COL32(8, 8, 9, 200) : IM_COL32(7, 8, 12, 200));
+}
 
-    // Base wash: near-black, lifting slightly toward grey at the top-left. Static: no moving shapes.
-    dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(34, 34, 36, 90), IM_COL32(18, 18, 20, 80),
-                                IM_COL32(8, 8, 9, 90), IM_COL32(18, 18, 20, 80));
+ImGuiID DockSpace()
+{
+    // DockSpaceOverViewport with a margin round it. The window has to keep that function's name: the
+    // dockspace's id comes from it, and saved layouts are stored under that id.
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float gap = ImGui::GetStyle().DockingSeparatorSize;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + gap, vp->WorkPos.y));
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x - gap * 2, vp->WorkSize.y));
+    ImGui::SetNextWindowViewport(vp->ID);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                   ImGuiWindowFlags_NoNavFocus;
+    char name[40];
+    ImFormatString(name, sizeof(name), "WindowOverViewport_%08X", vp->ID);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0)); // the backdrop shows between the cards
+    ImGui::Begin(name, nullptr, flags);
+    ImGui::PopStyleVar(3);
+    const ImGuiID id = ImGui::GetID("DockSpace");
+    // Tabs carry their own close buttons; the per-pane X would just duplicate them.
+    ImGui::DockSpace(id, ImVec2(0.f, 0.f), (ImGuiDockNodeFlags)ImGuiDockNodeFlags_NoCloseButton);
+    ImGui::End();
+    ImGui::PopStyleColor();
+    return id;
 }
 
 void DrawBackdrop()
@@ -141,25 +305,31 @@ void DecorateWindows()
 {
     ImGuiContext& g = *GImGui;
     ImGuiWindow* focusedRoot = g.NavWindow ? g.NavWindow->RootWindowDockTree : nullptr;
+    const ImGuiViewport* mainVp = ImGui::GetMainViewport();
     for (ImGuiWindow* w : g.Windows)
     {
         if (!w->Active || w->Hidden || (w->Flags & ImGuiWindowFlags_NoBackground)) continue;
-        if (w->Flags & ImGuiWindowFlags_Tooltip) continue;
         if (strncmp(w->Name, "WindowOverViewport_", 19) == 0) continue; // the transparent dockspace host
+        if (!strcmp(w->Name, "##MainMenuBar") || !strcmp(w->Name, "##toolbar") || !strcmp(w->Name, "##statusbar")) continue; // part of the backdrop
+        const ImVec2 p1(w->Pos.x + w->Size.x, w->Pos.y + w->Size.y);
 
         if (w->DockIsActive && w->DockNode)
         {
-            // A docked window and its tab bar form one pane: decorate the node once.
+            // A docked window and its tab bar form one card: decorate the node once.
             ImGuiDockNode* n = w->DockNode;
             if (n->VisibleWindow != w) continue;
-            bool focused = g.NavWindow && g.NavWindow->RootWindow == w;
-            DecoratePane(w->DrawList, n->Pos, ImVec2(n->Pos.x + n->Size.x, n->Pos.y + n->Size.y), 0.f, focused, true);
+            const bool focused = g.NavWindow && g.NavWindow->RootWindow == w;
+            const bool card = ImGui::DockNodeGetRootNode(n)->IsDockSpace(); // else part of a floating group
+            DecoratePane(w->DrawList, n->Pos, ImVec2(n->Pos.x + n->Size.x, n->Pos.y + n->Size.y),
+                         card ? g.Style.WindowRounding : 0.f, focused);
         }
-        else if (!(w->Flags & ImGuiWindowFlags_ChildWindow))
+        else if (!(w->Flags & ImGuiWindowFlags_ChildWindow) || (w->Flags & ImGuiWindowFlags_Popup))
         {
-            bool focused = w == focusedRoot && !(w->Flags & (ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_Popup));
-            DecoratePane(w->DrawList, w->Pos, ImVec2(w->Pos.x + w->Size.x, w->Pos.y + w->Size.y), w->WindowRounding, focused,
-                         false);
+            if (w->Viewport == mainVp)
+                Shadow(w->DrawList, w->Pos, p1, w->WindowRounding, mainVp->Pos,
+                       ImVec2(mainVp->Pos.x + mainVp->Size.x, mainVp->Pos.y + mainVp->Size.y));
+            const bool plain = (w->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip)) != 0;
+            DecoratePane(w->DrawList, w->Pos, p1, w->WindowRounding, w == focusedRoot && !plain);
         }
     }
 }
@@ -190,6 +360,21 @@ float ViewportScale(const ImGuiViewport* vp)
     return vp && vp->DpiScale > 0.f ? vp->DpiScale / g_mainDpi : 1.f;
 }
 } // namespace
+
+void SetAccent(int preset)
+{
+    preset = ImClamp(preset, 0, kAccentCount - 1);
+    static int applied = -1;
+    if (preset == applied) return;
+    applied = g_accent = preset;
+    const ImVec4 c = kAccents[preset].color;
+    auto mix = [&c](float to, float t) { return ImVec4(ImLerp(c.x, to, t), ImLerp(c.y, to, t), ImLerp(c.z, to, t), 1.f); };
+    kAccent = c;
+    kAccentHi = mix(1.f, preset == kAccentMono ? 0.78f : 0.34f);
+    kAccentDeep = mix(0.f, 0.28f);
+    ApplyPalette(ImGui::GetStyle());
+    if (g_dpiReady) ApplyPalette(g_baseStyle); // what ApplyScale starts from
+}
 
 void InitDpi(float mainDpi, float atlasDpi)
 {
@@ -385,8 +570,8 @@ void AsmLogo(ImDrawList* dl, ImVec2 p0, float s, ImFont* mono)
 {
     const ImVec2 p1(p0.x + s, p0.y + s);
     const float r = s * 0.22f;
-    dl->AddRectFilled(p0, p1, IM_COL32(22, 22, 24, 255), r);
-    dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 60), r);
+    dl->AddRectFilled(p0, p1, IM_COL32(24, 26, 32, 255), r);
+    dl->AddRect(p0, p1, Col(kAccent, 0.55f), r);
 
     // "90" - the x86 NOP - with a block caret, centred.
     ImFont* font = mono ? mono : ImGui::GetFont();
@@ -400,15 +585,16 @@ void AsmLogo(ImDrawList* dl, ImVec2 p0, float s, ImFont* mono)
     // The caret spans the digits' cap height (about 60% of the line, centred).
     const float capH = ts.y * 0.62f, cy = IM_ROUND(y + (ts.y - capH) * 0.5f);
     dl->AddRectFilled(ImVec2(x + ts.x + gap, cy), ImVec2(x + ts.x + gap + caretW, cy + IM_ROUND(capH)),
-                      IM_COL32(238, 238, 238, 170));
+                      ImGui::ColorConvertFloat4ToU32(kAccent));
 }
 
 bool SegmentedButton(const char* label, bool on)
 {
     if (on)
     {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        const ImVec4 fill(kAccent.x, kAccent.y, kAccent.z, 0.26f);
+        ImGui::PushStyleColor(ImGuiCol_Button, fill);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fill);
     }
     else ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     const bool pressed = ImGui::Button(label);
@@ -433,12 +619,21 @@ bool AccentButton(const char* label, const ImVec2& sizeArg)
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = st.FrameRounding;
-    if (hovered) Halo(dl, p0, p1, r, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.12f), ImGui::GetFontSize() * 0.4f);
-    ImVec4 fill = held ? kAccentDeep : hovered ? kAccentHi : kAccent;
+    if (disabled)
+    {
+        const bool none = ImGui::Button(label, size);
+        if (bold) ImGui::PopFont();
+        return none;
+    }
+    if (hovered) Halo(dl, p0, p1, r, ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.16f), ImGui::GetFontSize() * 0.4f);
+    // A slight top-to-bottom shade and a light top edge, so it reads as raised.
+    const ImVec4 fill = held ? kAccentDeep : hovered ? ImLerp(kAccent, kAccentHi, 0.45f) : kAccent;
+    const int v0 = dl->VtxBuffer.Size;
     dl->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), r);
-    // Glassy highlight over the upper half, and a crisp light rim.
-    // Flat fill: no glare, just a crisp rim.
-    dl->AddRect(p0, p1, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.18f)), r);
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, p0, ImVec2(p0.x, p1.y),
+                                                  ImGui::ColorConvertFloat4ToU32(ImLerp(fill, ImVec4(1, 1, 1, 1), 0.10f)),
+                                                  ImGui::ColorConvertFloat4ToU32(ImLerp(fill, ImVec4(0, 0, 0, 1), 0.10f)));
+    dl->AddLine(ImVec2(p0.x + r, p0.y + 0.5f), ImVec2(p1.x - r, p0.y + 0.5f), ImGui::GetColorU32(ImVec4(1, 1, 1, 0.35f)));
 
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
@@ -451,7 +646,37 @@ bool AccentButton(const char* label, const ImVec2& sizeArg)
     return pressed;
 }
 
-bool EmptyState(const char* icon, const char* title, const char* hint, const char* action)
+static void Tag(const char* text, ImU32 textCol, ImU32 fill, ImU32 border, float padX, float rounding)
+{
+    // Laid out like text (so it lines up with what is next to it); the shape reaches a little past the line.
+    ImGuiWindow* w = ImGui::GetCurrentWindow();
+    if (w->SkipItems) return;
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    const ImVec2 pos(w->DC.CursorPos.x, w->DC.CursorPos.y + w->DC.CurrLineTextBaseOffset);
+    const ImRect bb(pos, ImVec2(pos.x + ts.x + padX * 2, pos.y + ts.y));
+    ImGui::ItemSize(bb.GetSize(), 0.f);
+    if (!ImGui::ItemAdd(bb, 0)) return;
+    const float over = IM_ROUND(ts.y * 0.08f);
+    const ImVec2 p0(bb.Min.x, bb.Min.y - over), p1(bb.Max.x, bb.Max.y + over);
+    w->DrawList->AddRectFilled(p0, p1, fill, rounding);
+    if (border & IM_COL32_A_MASK) w->DrawList->AddRect(p0, p1, border, rounding);
+    w->DrawList->AddText(ImVec2(pos.x + padX, pos.y), textCol, text);
+}
+
+void Badge(const char* text, const ImVec4& col)
+{
+    const float em = ImGui::GetFontSize();
+    Tag(text, ImGui::GetColorU32(col), ImGui::GetColorU32(ImVec4(col.x, col.y, col.z, col.w * 0.15f)), 0, em * 0.5f, em * 0.35f);
+}
+
+void KeyCap(const char* text)
+{
+    const float em = ImGui::GetFontSize();
+    Tag(text, ImGui::GetColorU32(ImGuiCol_TextDisabled), ImGui::GetColorU32(ImVec4(1, 1, 1, 0.05f)),
+        ImGui::GetColorU32(ImVec4(1, 1, 1, 0.12f)), em * 0.4f, em * 0.28f);
+}
+
+bool EmptyState(const char* icon, const char* title, const char* hint, const char* action, bool primary)
 {
     const Fonts& f = GetFonts();
     ImFont* titleFont = f.title ? f.title : ImGui::GetFont();
@@ -460,33 +685,45 @@ bool EmptyState(const char* icon, const char* title, const char* hint, const cha
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
 
-    const float badge = em * 4.6f;
+    const float badge = IM_ROUND(em * 3.7f);
     const float wrap = ImMin(avail.x - em * 2, em * 26);
     ImVec2 titleSize = titleFont->CalcTextSizeA(FontPx(titleFont), FLT_MAX, 0, title);
     ImVec2 hintSize = ImGui::CalcTextSize(hint, nullptr, false, wrap);
     float actionH = action ? ImGui::GetFrameHeight() + em * 1.2f : 0.f;
-    float total = badge + em * 1.3f + titleSize.y + em * 0.5f + hintSize.y + actionH;
+    float total = badge + em * 1.0f + titleSize.y + em * 0.5f + hintSize.y + actionH;
     float y = origin.y + ImMax(em, (avail.y - total) * 0.45f);
     const float cx = origin.x + avail.x * 0.5f;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 c(cx, y + badge * 0.5f);
-    ImVec2 iconSize = iconFont->CalcTextSizeA(FontPx(iconFont), FLT_MAX, 0, icon);
-    dl->AddText(iconFont, FontPx(iconFont), ImVec2(c.x - iconSize.x * 0.5f, c.y - iconSize.y * 0.5f), Col(kAccentHi, 1.f),
-                icon);
-    y += badge + em * 1.3f;
+    // The icon on a tile in the accent colour.
+    const ImVec2 t0(IM_ROUND(c.x - badge * 0.5f), IM_ROUND(c.y - badge * 0.5f)), t1(t0.x + badge, t0.y + badge);
+    const float tr = badge * 0.27f, iconPx = badge * 0.50f;
+    dl->AddRectFilled(t0, t1, Col(kAccent, 0.11f), tr);
+    dl->AddRect(t0, t1, Col(kAccent, 0.26f), tr);
+    ImVec2 iconSize = iconFont->CalcTextSizeA(iconPx, FLT_MAX, 0, icon);
+    dl->AddText(iconFont, iconPx, ImVec2(c.x - iconSize.x * 0.5f, c.y - iconSize.y * 0.5f), Col(kAccentHi, 1.f), icon);
+    y += badge + em * 1.0f;
 
     dl->AddText(titleFont, FontPx(titleFont), ImVec2(cx - titleSize.x * 0.5f, y), ImGui::GetColorU32(ImGuiCol_Text), title);
     y += titleSize.y + em * 0.5f;
 
     // Hint lines centred individually.
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::SetCursorScreenPos(ImVec2(cx - hintSize.x * 0.5f, y));
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
-    ImGui::TextUnformatted(hint);
-    ImGui::PopTextWrapPos();
-    ImGui::PopStyleColor();
-    y += hintSize.y;
+    ImFont* font = ImGui::GetFont();
+    const char* end = hint + strlen(hint);
+    for (const char* s = hint; s < end;)
+    {
+        const char* nl = (const char*)memchr(s, '\n', (size_t)(end - s));
+        const char* stop = nl ? nl : end;
+        const char* e = font->CalcWordWrapPositionA(em / font->FontSize, s, stop, wrap);
+        if (e == s && e < stop) e++; // a panel too narrow for even one character
+        const float w = font->CalcTextSizeA(em, FLT_MAX, 0.f, s, e).x;
+        dl->AddText(ImVec2(IM_ROUND(cx - w * 0.5f), y), ImGui::GetColorU32(ImGuiCol_TextDisabled), s, e);
+        y += em;
+        s = e;
+        while (s < stop && *s == ' ') s++;
+        if (s == nl) s++;
+    }
 
     bool clicked = false;
     if (action)
@@ -495,7 +732,7 @@ bool EmptyState(const char* icon, const char* title, const char* hint, const cha
         ImFont* bold = f.bold ? f.bold : ImGui::GetFont();
         float w = bold->CalcTextSizeA(em, FLT_MAX, 0, action).x + ImGui::GetStyle().FramePadding.x * 4;
         ImGui::SetCursorScreenPos(ImVec2(cx - w * 0.5f, y));
-        clicked = AccentButton(action, ImVec2(w, 0));
+        clicked = primary ? AccentButton(action, ImVec2(w, 0)) : ImGui::Button(action, ImVec2(w, 0));
     }
     // Claim the rest of the region so the window's content size stays put.
     ImGui::SetCursorScreenPos(origin);
