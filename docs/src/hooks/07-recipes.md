@@ -281,20 +281,22 @@ see: Globals and hot swap, Exceptions in your code
 ### Example
 ```cpp
 #include <thread>
-static int& gen = Keep<int>("loop generation");
+bool g_run = false;
 
-void OnEnable() {                 // or OnRun, or a global constructor
-    int mine = ++gen;             // a newer build bumps it: older loops stop
-    std::thread([mine] {
-        while (gen == mine) {
+void OnEnable() {                 // or main, or a global constructor
+    g_run = true;
+    std::thread([] {
+        while (g_run) {
             uint64_t hp = Ptr(Module("game.exe") + 0x5F00, 0x18);
             if (hp && Mem<int>(hp) < 50) Mem<int>(hp) = 100;
             Sleep(100);
         }
     }).detach();
 }
-void OnDisable() { ++gen; }
+void OnDisable() { g_run = false; }
 ```
 
 ### Notes
+A rebuild, Detach and unloading the DLL end the loop by themselves, even a plain `while (true)`; `g_run` is for switching a cheat-table script off.
+
 Threads you start are guarded like HOOKs: a crash in one ends that thread with a message, not the game.

@@ -540,6 +540,7 @@ void App::Detach()
     for (auto& e : m_sigList) e.scanned = false;
     for (auto& w : m_watches) w.frozen = false;
     m_injected.clear();
+    m_nextInjectedCheck = 0;
     {
         std::lock_guard<std::mutex> lock(m_injectResultMutex);
         m_injectResults.clear();
@@ -565,50 +566,57 @@ static std::string ClockNow()
 
 void App::InjectPath(const std::wstring& path) { InjectPath(path, m_injectMethod); }
 
+App::InjectedDll& App::InjectedEntry(const std::wstring& path)
+{
+    for (InjectedDll& d : m_injected)
+        if (SameDll(d.path, path)) return d;
+    InjectedDll d;
+    d.path = path;
+    const std::string full = WideToUtf8(path.c_str());
+    const size_t sep = full.find_last_of("\\/");
+    d.name = sep == std::string::npos ? full : full.substr(sep + 1);
+    d.folder = sep == std::string::npos ? std::string() : full.substr(0, sep);
+    d.state = InjectedDll::Unloaded;
+    m_injected.push_back(std::move(d));
+    return m_injected.back();
+}
+
 void App::InjectPath(const std::wstring& path, InjectMethod method)
 {
     if (!m_proc.IsOpen()) return;
-    auto it = std::find_if(m_injected.begin(), m_injected.end(),
-                           [&](const InjectedDll& d) { return _wcsicmp(d.path.c_str(), path.c_str()) == 0; });
-    if (it == m_injected.end())
-    {
-        InjectedDll d;
-        d.path = path;
-        const std::string full = WideToUtf8(path.c_str());
-        const size_t sep = full.find_last_of("\\/");
-        d.name = sep == std::string::npos ? full : full.substr(sep + 1);
-        d.folder = sep == std::string::npos ? std::string() : full.substr(0, sep);
-        d.method = method;
-        m_injected.push_back(d);
-        it = m_injected.end() - 1;
-    }
-    InjectedDll& d = *it;
-    if (d.state == InjectedDll::Injecting) return;
+    InjectedDll& d = InjectedEntry(path);
+    if (d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading) return;
     d.state = InjectedDll::Injecting;
     d.error.clear();
+    d.canForce = false;
     d.when = ClockNow();
     m_showInjected = true;
+    if (std::none_of(m_everInjected.begin(), m_everInjected.end(), [&](const std::wstring& p) { return SameDll(p, path); }))
+        m_everInjected.push_back(path);
 
-    unsigned long pid = m_proc.Pid();
+    InjectResult r;
+    r.path = d.path;
+    r.pid = m_proc.Pid();
+    r.method = method;
     std::string dllName = d.name;
     std::string procName = m_proc.Name();
     const unsigned timeoutMs = (unsigned)m_injectTimeoutSec * 1000;
-    std::thread([this, path, pid, method, dllName, procName, timeoutMs]() {
-        std::string error;
-        HANDLE proc = (HANDLE)OpenForInjection(pid, error);
-        InjectMethod used = method;
-        const bool ok = proc && InjectDll(proc, path, timeoutMs, method, used, error);
+    std::thread([this, r, dllName, procName, timeoutMs]() mutable {
+        HANDLE proc = (HANDLE)OpenForInjection(r.pid, r.error);
+        // Loading a DLL that is loaded does nothing but add a reference, which then keeps it from unloading.
+        r.already = proc && DllLoaded(proc, r.path);
+        r.ok = r.already || (proc && InjectDll(proc, r.path, timeoutMs, r.method, r.method, r.error));
         if (proc) CloseHandle(proc);
-        std::string when = ClockNow();
-        const char* via = InjectMethodName(used);
-        std::string logMsg = ok ? "Injected " + dllName + " via " + via + " into " + procName
-                                : "Inject " + dllName + " failed: " + error;
+        r.when = ClockNow();
+        r.logMsg = r.already ? dllName + " is already loaded in " + procName + ": unload it first to load it again"
+                 : r.ok      ? "Injected " + dllName + " via " + InjectMethodName(r.method) + " into " + procName
+                             : "Inject " + dllName + " failed: " + r.error;
         std::lock_guard<std::mutex> lock(m_injectResultMutex);
-        m_injectResults.push_back({ path, ok, false, error, used, when, logMsg });
+        m_injectResults.push_back(std::move(r));
     }).detach();
 }
 
-void App::UnloadInjected(InjectedDll& d)
+void App::UnloadInjected(InjectedDll& d, bool force)
 {
     if (d.state == InjectedDll::Unloading || d.state == InjectedDll::Injecting) return;
     if (d.method == InjectMethod::ManualMap)
@@ -622,52 +630,86 @@ void App::UnloadInjected(InjectedDll& d)
     }
     d.state = InjectedDll::Unloading;
     d.error.clear();
+    d.canForce = false;
     d.when = ClockNow();
 
-    unsigned long pid = m_proc.Pid();
-    std::wstring dllPath = d.path;
+    InjectResult r;
+    r.path = d.path;
+    r.pid = m_proc.Pid();
+    r.unload = true;
     std::string dllName = d.name;
-    std::thread([this, pid, dllPath, dllName]() {
-        std::string err;
-        HANDLE proc = (HANDLE)OpenForInjection(pid, err);
-        const size_t sep = dllPath.find_last_of(L"\\/");
-        const wchar_t* file = sep != std::wstring::npos ? dllPath.c_str() + sep + 1 : dllPath.c_str();
-        const bool ok = proc && EjectDll(proc, file, 5000, err);
+    const unsigned timeoutMs = (unsigned)m_injectTimeoutSec * 1000;
+    std::thread([this, r, dllName, timeoutMs, force]() mutable {
+        HANDLE proc = (HANDLE)OpenForInjection(r.pid, r.error);
+        r.ok = proc && EjectDll(proc, r.path, timeoutMs, r.error, force, &r.canForce);
         if (proc) CloseHandle(proc);
-        std::string when = ClockNow();
-        std::string logMsg = ok ? "Unloaded " + dllName
-                                : "Unload " + dllName + " failed: " + err;
-        if (!ok) err = "Unload failed: " + err;
+        r.when = ClockNow();
+        r.logMsg = r.ok ? "Unloaded " + dllName : "Couldn't unload " + dllName + ": " + r.error;
         std::lock_guard<std::mutex> lock(m_injectResultMutex);
-        m_injectResults.push_back({ dllPath, ok, true, err, InjectMethod::Auto, when, logMsg });
+        m_injectResults.push_back(std::move(r));
     }).detach();
 }
 
 void App::DrainInjectResults()
 {
-    std::lock_guard<std::mutex> lock(m_injectResultMutex);
-    for (auto& r : m_injectResults)
+    std::vector<InjectResult> results;
     {
-        auto it = std::find_if(m_injected.begin(), m_injected.end(),
-                               [&](const InjectedDll& d) { return _wcsicmp(d.path.c_str(), r.path.c_str()) == 0; });
-        if (it != m_injected.end())
-        {
-            if (r.unload)
-            {
-                it->state = InjectedDll::Unloaded; // always allow re-injection
-                it->error = r.ok ? std::string() : r.error;
-            }
-            else
-            {
-                it->state = r.ok ? InjectedDll::Loaded : InjectedDll::Failed;
-                it->error = r.ok ? std::string() : r.error;
-                it->method = r.method;
-            }
-            it->when = r.when;
-        }
-        Log(r.logMsg);
+        std::lock_guard<std::mutex> lock(m_injectResultMutex);
+        results.swap(m_injectResults);
     }
-    m_injectResults.clear();
+    for (InjectResult& r : results)
+    {
+        Log(r.logMsg);
+        if (!m_proc.IsOpen() || r.pid != m_proc.Pid()) continue; // attached to something else meanwhile
+        InjectedDll& d = InjectedEntry(r.path);
+        // A DLL that couldn't be unloaded is still there, and stays listed that way.
+        d.state = r.unload ? (r.ok ? InjectedDll::Unloaded : InjectedDll::Loaded) : (r.ok ? InjectedDll::Loaded : InjectedDll::Failed);
+        d.error = r.ok ? std::string() : r.error;
+        d.canForce = r.canForce;
+        if (r.already) Glass::Toast(ICON_NEEDLE, d.name + " is already loaded", "Unload it first to load it again.", kColChanged);
+        else
+        {
+            d.when = r.when;
+            if (!r.unload) { d.method = r.method; d.found = false; }
+            m_proc.RefreshModules();
+        }
+        m_nextInjectedCheck = 0;
+    }
+    CheckInjected();
+}
+
+// DLLs come and go without x90: many unload themselves on a key, and one x90 loaded before it was restarted
+// is still in the game. About once a second the list is brought in line with what is loaded.
+void App::CheckInjected()
+{
+    if (!m_proc.IsOpen() || ImGui::GetTime() < m_nextInjectedCheck) return;
+    m_nextInjectedCheck = ImGui::GetTime() + 1.0;
+    if (m_injected.empty() && m_savedDlls.empty() && m_everInjected.empty()) return;
+    const std::vector<std::wstring> loaded = LoadedDlls(m_proc.Handle());
+    if (loaded.empty()) return; // couldn't be read
+    auto isLoaded = [&](const std::wstring& path) {
+        return std::any_of(loaded.begin(), loaded.end(), [&](const std::wstring& p) { return SameDll(p, path); });
+    };
+    for (InjectedDll& d : m_injected)
+    {
+        if (d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading || d.method == InjectMethod::ManualMap) continue;
+        const bool there = isLoaded(d.path);
+        if (there == (d.state == InjectedDll::Loaded)) continue;
+        d.state = there ? InjectedDll::Loaded : InjectedDll::Unloaded;
+        d.error.clear();
+        d.canForce = false;
+        d.when = ClockNow();
+        d.found = there;
+        Log(d.name + (there ? " is loaded in " : " is no longer loaded in ") + m_proc.Name());
+    }
+    for (const std::vector<std::wstring>* known : { &m_savedDlls, &m_everInjected })
+        for (const std::wstring& p : *known)
+        {
+            if (std::any_of(m_injected.begin(), m_injected.end(), [&](const InjectedDll& d) { return SameDll(d.path, p); }) || !isLoaded(p)) continue;
+            InjectedDll& d = InjectedEntry(p);
+            d.state = InjectedDll::Loaded;
+            d.found = true;
+        }
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,15 +1601,23 @@ void App::DrawInjectMenu()
             if (!live) ImGui::PopStyleColor();
             if (sub)
             {
-                if (live) ImGui::TextColored(kColOk, "Loaded via %s", InjectMethodName(d.method));
+                if (live) ImGui::TextColored(kColOk, d.found ? "Loaded" : "Loaded via %s", InjectMethodName(d.method));
                 else if (d.state == InjectedDll::Failed) ImGui::TextColored(kColErr, "Failed");
                 else ImGui::TextDisabled("Unloaded");
-                if (!d.error.empty()) ImGui::TextColored(kColErr, "%s", d.error.c_str());
+                if (!d.error.empty())
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Px(320));
+                    ImGui::TextUnformatted(d.error.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::PopStyleColor();
+                }
                 if (!d.folder.empty()) ImGui::TextDisabled("%s", d.folder.c_str());
                 ImGui::Separator();
                 if (live)
                 {
                     if (ImGui::MenuItem(ICON_STOP "  Unload")) UnloadInjected(d);
+                    if (d.canForce && ImGui::MenuItem(ICON_WARNING "  Unload anyway (may crash it)")) UnloadInjected(d, true);
                 }
                 else
                 {
@@ -1637,7 +1687,7 @@ void App::DrawInjectMethodCombo(float width)
 void App::DrawInjected()
 {
     DrainInjectResults();
-    if (!Glass::BeginPanel(kWinInject, &m_showInjected, ImVec2(Px(460), Px(300)))) return;
+    if (!Glass::BeginPanel(kWinInject, &m_showInjected, ImVec2(Px(600), Px(320)))) return;
     if (EndIfNoProcess(ICON_NEEDLE, "Attach to a process to load your own DLLs into it.")) return;
     if (m_injected.empty())
     {
@@ -1656,7 +1706,9 @@ void App::DrawInjected()
 
     const ImGuiStyle& st = ImGui::GetStyle();
     const float fullW = ImGui::GetContentRegionAvail().x;
-    const bool narrow = fullW < Px(340); // icon-only buttons, no time column
+    const bool narrow = fullW < Px(340); // icon-only buttons
+    // The name needs room more than these two do (its tooltip and right-click menu have both).
+    const bool showMethod = fullW >= Px(480), showTime = fullW >= Px(560);
 
     // Toolbar row 1: inject button + default method combo.
     if (Glass::AccentButton(narrow ? ICON_NEEDLE "##inject" : ICON_NEEDLE "  Inject DLL...")) InjectUserDll();
@@ -1713,18 +1765,40 @@ void App::DrawInjected()
     }
     ImGui::Spacing();
 
+    // What went wrong, and the way out if there is one.
+    for (InjectedDll& d : m_injected)
+    {
+        if (d.error.empty() || d.state == InjectedDll::Injecting || d.state == InjectedDll::Unloading) continue;
+        ImGui::PushID(&d);
+        ImGui::PushTextWrapPos(0.f);
+        if (d.state == InjectedDll::Loaded) ImGui::TextColored(kColChanged, ICON_WARNING "  Couldn't unload %s", d.name.c_str());
+        else ErrorText("%s", d.name.c_str());
+        ImGui::TextUnformatted(d.error.c_str());
+        ImGui::PopTextWrapPos();
+        if (d.canForce && d.state == InjectedDll::Loaded)
+        {
+            const bool force = ImGui::SmallButton("Unload anyway");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stops its threads and frees it. The game may crash.");
+            ImGui::SameLine();
+            if (force) UnloadInjected(d, true);
+        }
+        if (ImGui::SmallButton("Dismiss")) { d.error.clear(); d.canForce = false; if (d.state == InjectedDll::Failed) d.state = InjectedDll::Unloaded; }
+        ImGui::Spacing();
+        ImGui::PopID();
+    }
+
     // The name column takes what's left; the others fit their contents.
     const ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV |
                                ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings;
-    const int cols = narrow ? 3 : 5;
+    const int cols = 3 + showMethod + showTime;
     int remove = -1;
     if (ImGui::BeginTable("##injectedlist", cols, tf))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("DLL", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Status");
-        if (!narrow) ImGui::TableSetupColumn("Method");
-        if (!narrow) ImGui::TableSetupColumn("Time");
+        if (showMethod) ImGui::TableSetupColumn("Method");
+        if (showTime) ImGui::TableSetupColumn("Time");
         ImGui::TableSetupColumn("##actions");
         ImGui::TableHeadersRow();
         for (int i = 0; i < (int)m_injected.size(); i++)
@@ -1755,7 +1829,7 @@ void App::DrawInjected()
             else ImGui::TextDisabled("%s", d.name.c_str());
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s%s%s%s", d.name.c_str(), d.folder.empty() ? "" : "\n", d.folder.c_str(),
-                                  narrow && !d.when.empty() ? ("\n" + d.when).c_str() : "");
+                                  !showTime && !d.when.empty() ? ("\n" + d.when).c_str() : "");
 
             ImGui::TableNextColumn();
             if (d.state == InjectedDll::Injecting)
@@ -1768,27 +1842,32 @@ void App::DrawInjected()
             }
             else if (!d.error.empty())
             {
-                ErrorText("%s", live ? "Loaded" : "Failed");
+                if (live) ImGui::TextColored(kColChanged, "Still loaded");
+                else ErrorText("Failed");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", d.error.c_str());
             }
             else if (live)
             {
                 ImGui::TextColored(kColOk, "Loaded");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("via %s", InjectMethodName(d.method));
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(d.found ? "It was in the game already" : "via %s", InjectMethodName(d.method));
             }
             else ImGui::TextDisabled("Unloaded");
 
-            if (!narrow)
+            if (showMethod)
             {
                 ImGui::TableNextColumn();
                 if (live || rowBusy)
                 {
-                    ImGui::TextDisabled("%s", InjectMethodName(d.method));
+                    ImGui::TextDisabled("%s", d.found ? "-" : InjectMethodName(d.method));
                 }
                 else
                 {
-                    ImGui::SetNextItemWidth(-FLT_MIN);
-                    if (ImGui::BeginCombo("##m", InjectMethodName(d.method), ImGuiComboFlags_NoArrowButton))
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st.FramePadding.x, 0)); // as tall as the text beside it
+                    ImGui::SetNextItemWidth(ImGui::CalcTextSize("CreateRemoteThread").x + st.FramePadding.x * 2);
+                    const bool pick = ImGui::BeginCombo("##m", InjectMethodName(d.method), ImGuiComboFlags_NoArrowButton);
+                    ImGui::PopStyleVar();
+                    if (pick)
                     {
                         for (int mi = 0; mi < (int)InjectMethod::Count; mi++)
                         {
@@ -1802,7 +1881,7 @@ void App::DrawInjected()
                 }
             }
 
-            if (!narrow)
+            if (showTime)
             {
                 ImGui::TableNextColumn();
                 ImGui::TextDisabled("%s", d.when.c_str());
@@ -1845,15 +1924,15 @@ void App::DrawInjected()
                 ImGui::TextDisabled("%s", d.name.c_str());
                 if (!d.folder.empty()) ImGui::TextDisabled("%s", d.folder.c_str());
                 if (!d.when.empty()) ImGui::TextDisabled("Last: %s", d.when.c_str());
-                if (!d.error.empty()) ImGui::TextColored(kColErr, "%s", d.error.c_str());
                 ImGui::Separator();
                 if (!rowBusy)
                 {
                     if (live)
                     {
-                        ImGui::TextColored(kColOk, "Loaded via %s", InjectMethodName(d.method));
+                        ImGui::TextColored(kColOk, d.found ? "Loaded" : "Loaded via %s", InjectMethodName(d.method));
                         ImGui::Separator();
                         if (ImGui::MenuItem(ICON_STOP "  Unload")) UnloadInjected(d);
+                        if (d.canForce && ImGui::MenuItem(ICON_WARNING "  Unload anyway (may crash it)")) UnloadInjected(d, true);
                     }
                     else
                     {

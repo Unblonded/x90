@@ -16,6 +16,7 @@
 //                                 and a non-zero return value shows in the output.
 //   void OnRun(const char* args)  the older way, still supported: the params box as one string.
 //   void OnEnable() / OnDisable() cheat-table scripts: run when the script is switched on / off.
+//                                 A DLL on its own: run when it is loaded / unloaded.
 //
 // Helpers, usable anywhere:
 //   Print("hp=%d\n", hp)          text in the output pane, from any thread
@@ -37,6 +38,9 @@
 // rebuild. OnRun / OnEnable / OnDisable, the threads you start (CreateThread, std::thread) and your
 // global variables' constructors are guarded the same way. What it can't undo: memory you wrote
 // before the failure, and wrong values you hand back to the game.
+//
+// Unloading the DLL is safe at any time: OnDisable runs, the HOOKs come off, and main and your threads are
+// ended, also ones that loop forever. A rebuild (F5) ends the old build's main and threads the same way.
 //
 // This header is generated next to your code; you don't edit it.
 #pragma once
@@ -74,7 +78,9 @@ namespace memhook
 // a ThreadRec: the innermost Guard it is running under, so a failure can jump straight back to it.
 namespace shield
 {
-enum Trip : long { TripNone = 0, TripException, TripHang, TripAbort, TripExit, TripCorrupt };
+enum Trip : long { TripNone = 0, TripException, TripHang, TripAbort, TripExit, TripCorrupt,
+                   TripStop,         // this DLL is unloading (or a newer build took over)
+                   TripThreadExit }; // a thread your code started called ExitThread: `code` is its exit code
 
 struct alignas(16) Guard
 {
@@ -82,9 +88,12 @@ struct alignas(16) Guard
     Guard* prev;               // the guard this one is nested in
     volatile long tripped;     // a Trip once something went wrong
     volatile DWORD code;       // the exception code (TripException / TripCorrupt)
-    volatile ULONGLONG start;  // GetTickCount64() when it started (the hang watchdog)
+    volatile ULONGLONG deadline; // GetTickCount64() value past which it counts as hung, 0 = it may take forever
     long hook;                 // 1: a HOOK on a game thread (the watchdog may stop it if it never ends)
 };
+
+// A lock your code took, so that stopping it gives the lock back (see DropLocks).
+struct HeldLock { void* lock; const Guard* guard; long kind; };
 
 struct ThreadRec
 {
@@ -92,7 +101,15 @@ struct ThreadRec
     Guard* volatile top;       // innermost guard running on this thread, or null
     volatile long noBreak;     // > 0 while our own code holds a lock: the watchdog keeps out
     volatile long inVeh;       // the vectored handler is busy on this thread
-    volatile long userThread;  // a thread your code started
+    volatile long own;         // 1 = this library's own thread, 2 = one your code started, 0 = the game's
+    volatile long crt;         // the C runtime started it: how it ends (see HookFreeLibraryAndExitThread)
+    volatile long hooks;       // HOOKs this thread is inside
+    volatile long noStop;      // this thread is doing the unloading: it isn't stopped itself
+    void* volatile waitAddr;   // what it waits on, for waking it: WaitOnAddress,
+    void* volatile waitCv;     // a condition variable,
+    volatile long waitMsg;     // or window messages
+    volatile long heldCount;
+    HeldLock held[16];
     CONTEXT walk;              // scratch for the vectored handler (kept off the stack)
 };
 constexpr int kThreads = 256;
@@ -101,6 +118,8 @@ inline thread_local ThreadRec* t_rec = nullptr;
 
 // This thread's record, claimed on first use (null if all are taken: then only the __try guards).
 inline ThreadRec* Rec();
+// Ends the code this thread runs here if the DLL is unloading.
+inline void StopHere();
 
 // Brackets the places that hold one of our spinlocks: the watchdog never stops a thread in one.
 struct NoBreak
@@ -313,6 +332,7 @@ inline void PrintText(const char* fmt, ...)
     va_end(ap);
     if (n < 0) n = (int)strlen(line);
     PrintRaw(line, (size_t)n);
+    shield::StopHere();
 }
 
 // printf-style. A Mem<T>(...) argument is passed as its value, so Print("%d", Mem<int>(a)) works, and a
@@ -1136,23 +1156,30 @@ inline bool InThisDll(uint64_t a) { return a >= (uint64_t)ImageStart() && a < (u
 inline volatile long g_crtReady = 0; // set once the C runtime is initialised
 
 // ---- unloading: FreeLibrary while the game keeps running
-// Set first thing in DLL_PROCESS_DETACH. From then on the HOOKs and the exception handler step aside,
-// and DllMain waits for game threads still inside them and stops this DLL's own threads before the
-// code goes away (anything left pointing into it would crash the game on its next call).
-inline volatile long g_unloading = 0;
-inline volatile long g_inside = 0; // game threads in a HOOK's dispatch or in the exception handler
+// Nothing may still be running in this DLL, or lead into it, when its code goes away. Shutdown() (below)
+// sees to that: it calls your OnDisable, ends this DLL's threads, puts the game's code back and waits for
+// the game's threads to leave your HOOKs. x90 calls it through the exported x90_unload before it frees the
+// DLL; if another tool just frees it, DllMain does.
+//
+// Every way into this DLL that others hold (a HOOK's thunk, a thread's first function, the exception
+// handler) goes through a gate: a few instructions in memory that is never freed, which count who is
+// inside and, once the gate is closed, turn back whoever comes late.
+enum GateKind { GateHook, GateThread, GateVeh, GateKinds };
+struct Gate { volatile LONG closed; volatile LONG inside; };
+inline Gate* g_gates = nullptr; // [GateKinds]
+inline void* g_threadGate = nullptr;
+inline void* g_vehGate = nullptr;
+
+inline volatile long g_stopping = 0;     // unloading: everything of this DLL ends
+inline volatile long g_userStopping = 0; // your code ends, in main and in its threads (also when a newer build takes over)
+inline HANDLE g_stopEvent = nullptr;     // signalled with g_stopping
+inline HANDLE g_userStopEvent = nullptr; // signalled with g_userStopping
+inline volatile long g_down = 0;         // Shutdown: 1 = under way, 2 = finished
+inline volatile long g_enabled = 0;      // 1 = OnEnable is running, 2 = it ran, 3 = too late for it (unloading)
+inline bool g_loaderLock = false;        // it runs in DllMain, where no thread can finish exiting
+inline volatile long g_leftCount = 0;    // threads that left this DLL since then (for a join() in that state)
+inline volatile LONG g_left[256];
 inline PVOID g_veh = nullptr;
-// This DLL's own threads. `quiet` is 1 while one sleeps between rounds and 2 once it is done with
-// this DLL's code: either way it holds no lock, so it can be stopped where it is.
-struct OwnThread { HANDLE h; volatile long quiet; };
-inline OwnThread g_own[2] = {}; // the worker, the watchdog
-inline void Nap(OwnThread& t, DWORD ms)
-{
-    t.quiet = 1;
-    Sleep(ms);
-    while (g_unloading) Sleep(1000); // wait here to be stopped
-    t.quiet = 0;
-}
 
 inline void OnTerminate();
 inline void InstallThreadHandlers()
@@ -1175,7 +1202,8 @@ inline ThreadRec* Rec()
             r->top = nullptr;
             r->noBreak = 0;
             r->inVeh = 0;
-            r->userThread = 0;
+            r->own = r->crt = r->hooks = r->noStop = r->waitMsg = r->heldCount = 0;
+            r->waitAddr = r->waitCv = nullptr;
             t_rec = r;
             InstallThreadHandlers();
             return r;
@@ -1189,7 +1217,8 @@ inline void ReleaseRec()
     if (!r) return;
     t_rec = nullptr;
     r->top = nullptr;
-    r->userThread = 0;
+    if (g_down && r->own) g_left[(uint32_t)InterlockedIncrement(&g_leftCount) % 256] = r->tid;
+    r->own = 0;
     InterlockedExchange(&r->tid, 0);
 }
 
@@ -1205,6 +1234,15 @@ inline void Escape(long why, DWORD code = 0)
     r->noBreak = 0;
     RtlRestoreContext(&g->resume, nullptr);
 }
+
+// True once the code this thread runs has to end because the DLL is unloading.
+inline bool MustStop(const ThreadRec* r)
+{
+    return r && r->top && !r->noStop && !r->noBreak && (r->own ? g_userStopping : g_stopping);
+}
+inline void StopHere() { if (MustStop(t_rec)) Escape(TripStop); }
+
+inline void DropLocks(ThreadRec* r, const Guard* g, bool unlock);
 
 inline int Filter(DWORD code, Guard* g)
 {
@@ -1224,15 +1262,15 @@ __declspec(noinline) inline void CallPadded(GuardedFn fn, void* arg)
 }
 
 // Runs fn(arg) on this thread. TripNone if it finished, else what stopped it (details in g->code).
-// hook = 1: a HOOK on a game thread, which the watchdog may stop if it never finishes.
-__declspec(noinline) inline long RunGuarded(Guard* g, GuardedFn fn, void* arg, long hook)
+// hook = 1: a HOOK on a game thread. limitMs: how long it may take before the watchdog stops it, 0 = forever.
+__declspec(noinline) inline long RunGuarded(Guard* g, GuardedFn fn, void* arg, long hook, DWORD limitMs = 0)
 {
     ThreadRec* r = Rec();
     g->prev = r ? r->top : nullptr;
     g->hook = hook;
     g->code = 0;
     g->tripped = TripNone;
-    g->start = GetTickCount64();
+    g->deadline = limitMs ? GetTickCount64() + limitMs : 0;
     RtlCaptureContext(&g->resume);
     // A failure resumes right here a second time, with g->tripped set.
     long trip = g->tripped;
@@ -1243,6 +1281,7 @@ __declspec(noinline) inline long RunGuarded(Guard* g, GuardedFn fn, void* arg, l
         __except (Filter(GetExceptionCode(), g)) { trip = TripException; }
     }
     if (r) r->top = g->prev;
+    if (r && r->heldCount) DropLocks(r, g, trip != TripNone);
     if (trip == TripException && g->code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw(); // re-arm the guard page
     return trip;
 }
@@ -1324,13 +1363,7 @@ inline bool WalksTo(CONTEXT* c, ULONG64 rsp)
 }
 
 inline LONG VehBody(EXCEPTION_POINTERS* ep);
-inline LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
-{
-    InterlockedIncrement(&g_inside);
-    const LONG r = g_unloading ? EXCEPTION_CONTINUE_SEARCH : VehBody(ep);
-    InterlockedDecrement(&g_inside);
-    return r;
-}
+inline LONG CALLBACK Veh(EXCEPTION_POINTERS* ep) { return VehBody(ep); }
 
 inline LONG VehBody(EXCEPTION_POINTERS* ep)
 {
@@ -1358,8 +1391,13 @@ inline LONG VehBody(EXCEPTION_POINTERS* ep)
 
 enum { RCreateThread, RExitProcess, RTerminateProcess, RExitThread, RIsProcessorFeaturePresent,
        RUnhandledExceptionFilter, RSetUnhandledExceptionFilter, RFreeLibrary, RRaiseFailFastException,
-       RGetStdHandle, RGetFileType, RWriteFile,
-       RCrtExit, RCrtUExit, RCrtUUExit, RCrtQuickExit, RCrtAbort, RCrtTerminate, RBeginThreadEx,
+       RGetStdHandle, RGetFileType, RWriteFile, RFreeLibraryAndExitThread, RGetModuleHandleExW,
+       RSleep, RSleepEx, RWaitForSingleObject, RWaitForSingleObjectEx, RWaitForMultipleObjects, RWaitForMultipleObjectsEx,
+       RSleepConditionVariableSRW, RSleepConditionVariableCS, RWaitOnAddress, RWakeByAddressAll,
+       RAcquireSRWLockExclusive, RTryAcquireSRWLockExclusive, RReleaseSRWLockExclusive, RAcquireSRWLockShared,
+       RTryAcquireSRWLockShared, RReleaseSRWLockShared, REnterCriticalSection, RTryEnterCriticalSection, RLeaveCriticalSection,
+       RGetMessageW, RGetMessageA, RWaitMessage, RMsgWaitForMultipleObjects, RMsgWaitForMultipleObjectsEx, RPostThreadMessageW,
+       RCrtExit, RCrtUExit, RCrtUUExit, RCrtQuickExit, RCrtAbort, RCrtTerminate, RBeginThreadEx, REndThreadEx,
        RVfprintf, RPuts, RFputs, RFputc, RPutchar, RFwrite, RCount };
 inline void* g_real[RCount];
 
@@ -1394,39 +1432,373 @@ inline BOOL WINAPI HookWriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD written
     return ((decltype(&WriteFile))g_real[RWriteFile])(h, buf, n, written, ov);
 }
 
-struct StartArgs { LPTHREAD_START_ROUTINE fn; LPVOID arg; };
+// ---- this DLL's threads: the worker, the watchdog and every thread your code starts
+
+struct StartArgs { LPTHREAD_START_ROUTINE fn; LPVOID arg; long own; long crt; };
 struct ThreadCall { LPTHREAD_START_ROUTINE fn; LPVOID arg; DWORD ret; };
 inline void CallThread(void* p) { ThreadCall* t = (ThreadCall*)p; t->ret = t->fn(t->arg); }
 
-// Every thread this DLL starts (CreateThread, std::thread, _beginthreadex) begins here.
+// Where each of them begins, through a gate.
 inline DWORD WINAPI ThreadStart(LPVOID p)
 {
     const StartArgs s = *(StartArgs*)p;
     HeapFree(GetProcessHeap(), 0, p);
-    if (ThreadRec* r = Rec()) r->userThread = 1;
-    Guard g;
-    ThreadCall call{ s.fn, s.arg, 0 };
-    const long trip = RunGuarded(&g, CallThread, &call, 0);
-    if (trip)
+    if (ThreadRec* r = Rec()) { r->crt = s.crt; r->own = s.own; }
+    DWORD ret = 1;
+    if (s.own == 1) ret = s.fn(s.arg);
+    else if (!g_userStopping)
     {
-        char why[200];
-        Print("[A thread your code started was stopped: %s. The game keeps running.]\n", Describe(trip, g.code, why, sizeof(why)));
+        Guard g;
+        ThreadCall call{ s.fn, s.arg, 0 };
+        const long trip = RunGuarded(&g, CallThread, &call, 0);
+        ret = trip == TripThreadExit ? g.code : trip ? 1 : call.ret;
+        if (trip && trip != TripThreadExit && trip != TripStop)
+        {
+            char why[200];
+            Print("[A thread your code started was stopped: %s. The game keeps running.]\n", Describe(trip, g.code, why, sizeof(why)));
+        }
     }
     ReleaseRec();
-    return trip ? 1 : call.ret;
+    return ret;
 }
+
+inline HANDLE StartThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPVOID arg, DWORD flags,
+                          LPDWORD tid, long own, long crt)
+{
+    StartArgs* s = (StartArgs*)HeapAlloc(GetProcessHeap(), 0, sizeof(StartArgs));
+    if (!s) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    *s = { fn, arg, own, crt };
+    HANDLE h = ((decltype(&CreateThread))g_real[RCreateThread])(sa, stack, (LPTHREAD_START_ROUTINE)g_threadGate, s, flags, tid);
+    if (!h) HeapFree(GetProcessHeap(), 0, s);
+    return h;
+}
+
+inline thread_local bool t_crtThread = false; // the C runtime is about to start a thread (std::thread, _beginthreadex)
 
 inline HANDLE WINAPI HookCreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPVOID arg,
                                       DWORD flags, LPDWORD tid)
 {
-    const auto real = (decltype(&CreateThread))g_real[RCreateThread];
-    StartArgs* s = (StartArgs*)HeapAlloc(GetProcessHeap(), 0, sizeof(StartArgs));
-    if (!s) return real(sa, stack, fn, arg, flags, tid);
-    s->fn = fn;
-    s->arg = arg;
-    HANDLE h = real(sa, stack, ThreadStart, s, flags, tid);
-    if (!h) HeapFree(GetProcessHeap(), 0, s);
-    return h;
+    const bool crt = t_crtThread;
+    t_crtThread = false;
+    StopHere();
+    if (g_userStopping) { SetLastError(ERROR_SHUTDOWN_IN_PROGRESS); return nullptr; }
+    return StartThread(sa, stack, fn, arg, flags, tid, 2, crt);
+}
+
+// The C runtime keeps this DLL loaded for as long as a thread it started runs, so FreeLibrary would do
+// nothing until your threads end by themselves. Shutdown ends them, so they don't hold on to it.
+inline BOOL WINAPI HookGetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE* out)
+{
+    constexpr DWORD from = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, same = GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if ((flags & from) && !(flags & (same | GET_MODULE_HANDLE_EX_FLAG_PIN)) && InThisDll((uint64_t)name))
+    {
+        flags |= same;
+        t_crtThread = true;
+    }
+    return ((decltype(&GetModuleHandleExW))g_real[RGetModuleHandleExW])(flags, name, out);
+}
+
+// ---- waits
+// Code of yours that waits (Sleep, an event, a mutex, a condition variable, window messages) stops waiting
+// when the DLL unloads, and ends there. In OnDisable and your globals' destructors a wait goes on as
+// usual, but not for good: past the guard's deadline it counts as hung.
+
+inline void RealSleep(DWORD ms) { ((decltype(&Sleep))g_real[RSleep])(ms); }
+
+// Has the thread behind `h`, one of this DLL's, left its code since the unload began?
+inline bool ThreadLeft(HANDLE h)
+{
+    const DWORD tid = GetThreadId(h);
+    if (tid) for (const volatile LONG& t : g_left) if ((DWORD)t == tid) return true;
+    return false;
+}
+
+// A wait on the thread that does the unloading; `h` may be null (a plain sleep).
+inline DWORD UnloadWait(const Guard* g, HANDLE h, DWORD ms, BOOL alertable)
+{
+    const auto real = (decltype(&WaitForSingleObjectEx))g_real[RWaitForSingleObjectEx];
+    const ULONGLONG began = GetTickCount64();
+    for (;;)
+    {
+        // In DllMain a thread can't finish exiting, so waiting for it (join) would never end: having left
+        // this DLL is what counts.
+        if (h && g_loaderLock && ThreadLeft(h)) return WAIT_OBJECT_0;
+        const ULONGLONG now = GetTickCount64(), spent = now - began;
+        if (g->deadline && now >= g->deadline) Escape(TripHang);
+        if (ms != INFINITE && spent >= ms) return WAIT_TIMEOUT;
+        const DWORD slice = ms != INFINITE && ms - spent < 10 ? (DWORD)(ms - spent) : 10;
+        if (!h) { RealSleep(slice); continue; }
+        const DWORD w = real(h, slice, alertable);
+        if (w != WAIT_TIMEOUT) return w;
+    }
+}
+
+inline HANDLE StopEventOf(const ThreadRec* r) { return r->own ? g_userStopEvent : g_stopEvent; }
+
+inline DWORD WINAPI HookWaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
+{
+    const auto real = (decltype(&WaitForSingleObjectEx))g_real[RWaitForSingleObjectEx];
+    ThreadRec* r = t_rec;
+    if (!ms || !r || !r->top) return real(h, ms, alertable);
+    if (r->noStop) return r->top->deadline ? UnloadWait(r->top, h, ms, alertable) : real(h, ms, alertable);
+    StopHere();
+    DWORD w;
+    if ((LONG_PTR)h <= 0) w = real(h, ms, alertable); // GetCurrentThread() and the like can't be waited on in a group
+    else
+    {
+        const HANDLE two[2] = { h, StopEventOf(r) };
+        w = ((decltype(&WaitForMultipleObjectsEx))g_real[RWaitForMultipleObjectsEx])(2, two, FALSE, ms, alertable);
+        if (w == WAIT_OBJECT_0 + 1) { StopHere(); w = real(h, ms, alertable); }
+    }
+    StopHere();
+    return w;
+}
+inline DWORD WINAPI HookWaitForSingleObject(HANDLE h, DWORD ms) { return HookWaitForSingleObjectEx(h, ms, FALSE); }
+
+inline DWORD WINAPI HookSleepEx(DWORD ms, BOOL alertable)
+{
+    ThreadRec* r = t_rec;
+    if (!ms || !r || !r->top) return ((decltype(&SleepEx))g_real[RSleepEx])(ms, alertable);
+    if (r->noStop)
+    {
+        if (!r->top->deadline) return ((decltype(&SleepEx))g_real[RSleepEx])(ms, alertable);
+        UnloadWait(r->top, nullptr, ms, FALSE);
+        return 0;
+    }
+    StopHere();
+    const DWORD w = ((decltype(&WaitForSingleObjectEx))g_real[RWaitForSingleObjectEx])(StopEventOf(r), ms, alertable);
+    StopHere();
+    return w == WAIT_IO_COMPLETION ? w : 0;
+}
+inline void WINAPI HookSleep(DWORD ms)
+{
+    ThreadRec* r = t_rec;
+    if (!ms || !r || !r->top) RealSleep(ms);
+    else HookSleepEx(ms, FALSE);
+}
+
+inline DWORD WINAPI HookWaitForMultipleObjectsEx(DWORD n, const HANDLE* h, BOOL all, DWORD ms, BOOL alertable)
+{
+    const auto real = (decltype(&WaitForMultipleObjectsEx))g_real[RWaitForMultipleObjectsEx];
+    ThreadRec* r = t_rec;
+    if (!ms || !r || !r->top || !n || n > MAXIMUM_WAIT_OBJECTS || (r->noStop && !r->top->deadline)) return real(n, h, all, ms, alertable);
+    if (!r->noStop && !all && n < MAXIMUM_WAIT_OBJECTS)
+    {
+        StopHere();
+        HANDLE more[MAXIMUM_WAIT_OBJECTS];
+        memcpy(more, h, n * sizeof(HANDLE));
+        more[n] = StopEventOf(r);
+        DWORD w = real(n + 1, more, FALSE, ms, alertable);
+        if (w == WAIT_OBJECT_0 + n) { StopHere(); w = real(n, h, FALSE, ms, alertable); }
+        StopHere();
+        return w;
+    }
+    // All of them at once (or no room for one more): in short waits, looking up in between.
+    const ULONGLONG began = GetTickCount64();
+    for (;;)
+    {
+        StopHere();
+        const ULONGLONG now = GetTickCount64(), spent = now - began;
+        if (r->noStop && now >= r->top->deadline) Escape(TripHang);
+        const DWORD left = ms == INFINITE ? INFINITE : spent >= ms ? 0 : (DWORD)(ms - spent);
+        const DWORD w = real(n, h, all, left < 20 ? left : 20, alertable);
+        if (w != WAIT_TIMEOUT || !left) return w;
+    }
+}
+inline DWORD WINAPI HookWaitForMultipleObjects(DWORD n, const HANDLE* h, BOOL all, DWORD ms)
+{
+    return HookWaitForMultipleObjectsEx(n, h, all, ms, FALSE);
+}
+
+// How long a wait may take on the unloading thread (its guard's deadline).
+inline DWORD CapWait(const ThreadRec* r, DWORD ms)
+{
+    if (!r || !r->top || !r->noStop || !r->top->deadline) return ms;
+    const ULONGLONG now = GetTickCount64(), end = r->top->deadline;
+    if (now >= end) return 0;
+    return end - now < ms ? (DWORD)(end - now) : ms;
+}
+
+template <class Wait>
+inline BOOL CvWait(void* cv, DWORD ms, Wait wait)
+{
+    ThreadRec* r = t_rec;
+    const bool mine = r && r->top && !r->noStop;
+    if (mine) InterlockedExchangePointer(&r->waitCv, cv); // seen by Shutdown, or it is already stopping and we see that
+    if (mine && MustStop(r)) { r->waitCv = nullptr; StopHere(); }
+    const DWORD cap = CapWait(r, ms);
+    const BOOL ok = wait(cap);
+    const DWORD err = GetLastError();
+    if (mine) r->waitCv = nullptr;
+    StopHere();
+    if (!ok && cap != ms && err == ERROR_TIMEOUT) Escape(TripHang);
+    SetLastError(err);
+    return ok;
+}
+inline BOOL WINAPI HookSleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD ms, ULONG flags)
+{
+    return CvWait(cv, ms, [&](DWORD t) {
+        return ((decltype(&SleepConditionVariableSRW))g_real[RSleepConditionVariableSRW])(cv, lock, t, flags);
+    });
+}
+inline BOOL WINAPI HookSleepConditionVariableCS(PCONDITION_VARIABLE cv, PCRITICAL_SECTION lock, DWORD ms)
+{
+    return CvWait(cv, ms, [&](DWORD t) {
+        return ((decltype(&SleepConditionVariableCS))g_real[RSleepConditionVariableCS])(cv, lock, t);
+    });
+}
+
+inline BOOL WINAPI HookWaitOnAddress(volatile VOID* at, PVOID compare, SIZE_T size, DWORD ms)
+{
+    using Fn = BOOL(WINAPI*)(volatile VOID*, PVOID, SIZE_T, DWORD);
+    ThreadRec* r = t_rec;
+    const bool mine = r && r->top && !r->noStop;
+    if (mine) InterlockedExchangePointer(&r->waitAddr, (void*)at);
+    if (mine && MustStop(r)) { r->waitAddr = nullptr; StopHere(); }
+    const DWORD cap = CapWait(r, ms);
+    const BOOL ok = ((Fn)g_real[RWaitOnAddress])(at, compare, size, cap);
+    const DWORD err = GetLastError();
+    if (mine) r->waitAddr = nullptr;
+    StopHere();
+    if (!ok && cap != ms && err == ERROR_TIMEOUT) Escape(TripHang);
+    SetLastError(err);
+    return ok;
+}
+
+// ---- locks
+// Code that is stopped doesn't get to unlock what it locked, and everyone else who wants that lock - a HOOK
+// on a game thread, say - would wait forever. So the locks your code holds (std::mutex, critical sections)
+// are noted, and given back when it is stopped.
+enum LockKind { LockSrw, LockSrwShared, LockCs };
+
+inline void RawUnlock(void* lock, long kind)
+{
+    if (kind == LockSrw) ((decltype(&ReleaseSRWLockExclusive))g_real[RReleaseSRWLockExclusive])((PSRWLOCK)lock);
+    else if (kind == LockSrwShared) ((decltype(&ReleaseSRWLockShared))g_real[RReleaseSRWLockShared])((PSRWLOCK)lock);
+    else ((decltype(&LeaveCriticalSection))g_real[RLeaveCriticalSection])((LPCRITICAL_SECTION)lock);
+}
+
+// `g` is over: gives back what is still locked under it if it was stopped (`unlock`), else forgets about it.
+__declspec(noinline) inline void DropLocks(ThreadRec* r, const Guard* g, bool unlock)
+{
+    while (r->heldCount > 0 && r->held[r->heldCount - 1].guard == g)
+    {
+        const HeldLock h = r->held[--r->heldCount];
+        if (!unlock) continue;
+        __try { RawUnlock(h.lock, h.kind); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+}
+
+template <class Lock, class Try> inline void TakeLock(void* lock, long kind, Lock take, Try tryTake)
+{
+    ThreadRec* r = t_rec;
+    if (!r || !r->top) { take(); return; }
+    if (r->noStop && r->top->deadline) // the unloading thread doesn't wait for good
+        while (!tryTake())
+        {
+            if (GetTickCount64() >= r->top->deadline) Escape(TripHang);
+            RealSleep(1);
+        }
+    else
+    {
+        InterlockedIncrement(&r->noBreak);
+        if (!tryTake())
+        {
+            InterlockedDecrement(&r->noBreak); // while it waits, it may be ended
+            take();
+            InterlockedIncrement(&r->noBreak);
+        }
+        if (r->heldCount < 16) { r->held[r->heldCount] = { lock, r->top, kind }; r->heldCount++; }
+        InterlockedDecrement(&r->noBreak);
+    }
+}
+inline void GiveLock(void* lock, long kind)
+{
+    ThreadRec* r = t_rec;
+    if (!r || !r->top) { RawUnlock(lock, kind); return; }
+    InterlockedIncrement(&r->noBreak);
+    for (long i = r->heldCount - 1; i >= 0; i--)
+        if (r->held[i].lock == lock && r->held[i].kind == kind)
+        {
+            for (long k = i + 1; k < r->heldCount; k++) r->held[k - 1] = r->held[k];
+            r->heldCount--;
+            break;
+        }
+    RawUnlock(lock, kind);
+    InterlockedDecrement(&r->noBreak);
+}
+template <class Try> inline bool TryLock(void* lock, long kind, Try tryTake)
+{
+    ThreadRec* r = t_rec;
+    if (!r || !r->top || r->noStop) return tryTake();
+    InterlockedIncrement(&r->noBreak);
+    const bool ok = tryTake();
+    if (ok && r->heldCount < 16) { r->held[r->heldCount] = { lock, r->top, kind }; r->heldCount++; }
+    InterlockedDecrement(&r->noBreak);
+    return ok;
+}
+
+inline BOOLEAN WINAPI HookTryAcquireSRWLockExclusive(PSRWLOCK l)
+{
+    return TryLock(l, LockSrw, [l] { return ((decltype(&TryAcquireSRWLockExclusive))g_real[RTryAcquireSRWLockExclusive])(l) != 0; });
+}
+inline BOOLEAN WINAPI HookTryAcquireSRWLockShared(PSRWLOCK l)
+{
+    return TryLock(l, LockSrwShared, [l] { return ((decltype(&TryAcquireSRWLockShared))g_real[RTryAcquireSRWLockShared])(l) != 0; });
+}
+inline BOOL WINAPI HookTryEnterCriticalSection(LPCRITICAL_SECTION l)
+{
+    return TryLock(l, LockCs, [l] { return ((decltype(&TryEnterCriticalSection))g_real[RTryEnterCriticalSection])(l) != 0; });
+}
+inline void WINAPI HookAcquireSRWLockExclusive(PSRWLOCK l)
+{
+    TakeLock(l, LockSrw, [l] { ((decltype(&AcquireSRWLockExclusive))g_real[RAcquireSRWLockExclusive])(l); },
+             [l] { return ((decltype(&TryAcquireSRWLockExclusive))g_real[RTryAcquireSRWLockExclusive])(l) != 0; });
+}
+inline void WINAPI HookAcquireSRWLockShared(PSRWLOCK l)
+{
+    TakeLock(l, LockSrwShared, [l] { ((decltype(&AcquireSRWLockShared))g_real[RAcquireSRWLockShared])(l); },
+             [l] { return ((decltype(&TryAcquireSRWLockShared))g_real[RTryAcquireSRWLockShared])(l) != 0; });
+}
+inline void WINAPI HookEnterCriticalSection(LPCRITICAL_SECTION l)
+{
+    TakeLock(l, LockCs, [l] { ((decltype(&EnterCriticalSection))g_real[REnterCriticalSection])(l); },
+             [l] { return ((decltype(&TryEnterCriticalSection))g_real[RTryEnterCriticalSection])(l) != 0; });
+}
+inline void WINAPI HookReleaseSRWLockExclusive(PSRWLOCK l) { GiveLock(l, LockSrw); }
+inline void WINAPI HookReleaseSRWLockShared(PSRWLOCK l) { GiveLock(l, LockSrwShared); }
+inline void WINAPI HookLeaveCriticalSection(LPCRITICAL_SECTION l) { GiveLock(l, LockCs); }
+
+template <class Wait> inline auto MessageWait(Wait wait)
+{
+    ThreadRec* r = t_rec;
+    const bool mine = r && r->top && !r->noStop;
+    if (mine) { InterlockedExchange(&r->waitMsg, 1); if (MustStop(r)) { r->waitMsg = 0; StopHere(); } }
+    const auto ret = wait();
+    if (mine) r->waitMsg = 0;
+    StopHere();
+    return ret;
+}
+inline BOOL WINAPI HookGetMessageW(LPMSG m, HWND w, UINT lo, UINT hi)
+{
+    return MessageWait([&] { return ((decltype(&GetMessageW))g_real[RGetMessageW])(m, w, lo, hi); });
+}
+inline BOOL WINAPI HookGetMessageA(LPMSG m, HWND w, UINT lo, UINT hi)
+{
+    return MessageWait([&] { return ((decltype(&GetMessageA))g_real[RGetMessageA])(m, w, lo, hi); });
+}
+inline BOOL WINAPI HookWaitMessage()
+{
+    return MessageWait([&] { return ((decltype(&WaitMessage))g_real[RWaitMessage])(); });
+}
+inline DWORD WINAPI HookMsgWaitForMultipleObjects(DWORD n, const HANDLE* h, BOOL all, DWORD ms, DWORD mask)
+{
+    return MessageWait([&] { return ((decltype(&MsgWaitForMultipleObjects))g_real[RMsgWaitForMultipleObjects])(n, h, all, ms, mask); });
+}
+inline DWORD WINAPI HookMsgWaitForMultipleObjectsEx(DWORD n, const HANDLE* h, DWORD ms, DWORD mask, DWORD flags)
+{
+    return MessageWait([&] { return ((decltype(&MsgWaitForMultipleObjectsEx))g_real[RMsgWaitForMultipleObjectsEx])(n, h, ms, mask, flags); });
 }
 
 template<class F>
@@ -1461,16 +1833,11 @@ inline void __cdecl HookCrtTerminate() { Escape(TripAbort, 0); ((void(__cdecl*)(
 inline uintptr_t __cdecl HookBeginThreadEx(void* sec, unsigned stack, unsigned(__stdcall* fn)(void*), void* arg,
                                            unsigned flags, unsigned* tid)
 {
-    using Real = uintptr_t(__cdecl*)(void*, unsigned, unsigned(__stdcall*)(void*), void*, unsigned, unsigned*);
-    const Real real = (Real)g_real[RBeginThreadEx];
-    StartArgs* s = (StartArgs*)HeapAlloc(GetProcessHeap(), 0, sizeof(StartArgs));
-    if (!s) return real(sec, stack, fn, arg, flags, tid);
-    s->fn = (LPTHREAD_START_ROUTINE)fn;
-    s->arg = arg;
-    const uintptr_t h = real(sec, stack, (unsigned(__stdcall*)(void*))ThreadStart, s, flags, tid);
-    if (!h) HeapFree(GetProcessHeap(), 0, s);
-    return h;
+    // Not through the runtime: it would keep this DLL loaded until the thread ends.
+    return (uintptr_t)HookCreateThread((LPSECURITY_ATTRIBUTES)sec, stack, (LPTHREAD_START_ROUTINE)fn, arg, flags, (LPDWORD)tid);
 }
+inline void WINAPI HookExitThread(DWORD code);
+inline void __cdecl HookEndThreadEx(unsigned code) { HookExitThread(code); }
 
 // printf / fprintf(stdout|stderr, ...) all end here.
 inline int __cdecl HookVfprintf(unsigned __int64 opt, FILE* f, const char* fmt, _locale_t loc, va_list ap)
@@ -1539,8 +1906,25 @@ inline BOOL WINAPI HookTerminateProcess(HANDLE h, UINT code)
 inline void WINAPI HookExitThread(DWORD code)
 {
     ThreadRec* r = t_rec;
-    if (r && r->top && !r->userThread) Escape(TripExit, 0); // a game thread (or the OnRun one) must not end
+    if (r && r->top) // a game thread (or the OnRun one) must not end; one your code started ends by returning
+        Escape(r->own == 2 && !r->top->prev ? TripThreadExit : TripExit, r->own == 2 && !r->top->prev ? code : 0);
     ((decltype(&ExitThread))g_real[RExitThread])(code);
+}
+
+inline bool Shutdown(bool loaderLock);
+
+// The usual way for a DLL to unload itself, from a thread of its own: works in main / OnRun / OnEnable and in
+// threads your code started. (The C runtime also ends its threads with it.)
+inline void WINAPI HookFreeLibraryAndExitThread(HMODULE m, DWORD code)
+{
+    ThreadRec* r = t_rec;
+    if (m == (HMODULE)&__ImageBase && r && r->top)
+    {
+        if (r->top->hook || !r->own) Escape(TripExit, 0); // on a game thread
+        if (r->crt && !r->top->prev) Escape(TripThreadExit, code);
+        if (!Shutdown(false)) { Print("[Not unloaded: a HOOK is still running.]\n"); Escape(TripExit, 0); }
+    }
+    ((decltype(&FreeLibraryAndExitThread))g_real[RFreeLibraryAndExitThread])(m, code);
 }
 
 // With "no fast-fail", the C runtime reports a stack overrun or a bad argument through
@@ -1634,6 +2018,38 @@ __declspec(safebuffers) inline void PatchImports()
         while (*a && *a == *b) { a++; b++; }
         return *a == *b;
     };
+    struct Reroute { const char* name; void* hook; int slot; };
+    const Reroute list[] = {
+#define X90_REROUTE(name) { #name, (void*)&Hook##name, R##name }
+        X90_REROUTE(CreateThread), X90_REROUTE(ExitProcess), X90_REROUTE(TerminateProcess), X90_REROUTE(ExitThread),
+        X90_REROUTE(IsProcessorFeaturePresent), X90_REROUTE(UnhandledExceptionFilter), X90_REROUTE(SetUnhandledExceptionFilter),
+        X90_REROUTE(FreeLibrary), X90_REROUTE(RaiseFailFastException), X90_REROUTE(GetStdHandle), X90_REROUTE(GetFileType),
+        X90_REROUTE(WriteFile), X90_REROUTE(FreeLibraryAndExitThread), X90_REROUTE(GetModuleHandleExW),
+        X90_REROUTE(Sleep), X90_REROUTE(SleepEx), X90_REROUTE(WaitForSingleObject), X90_REROUTE(WaitForSingleObjectEx),
+        X90_REROUTE(WaitForMultipleObjects), X90_REROUTE(WaitForMultipleObjectsEx), X90_REROUTE(SleepConditionVariableSRW),
+        X90_REROUTE(SleepConditionVariableCS), X90_REROUTE(WaitOnAddress), X90_REROUTE(AcquireSRWLockExclusive),
+        X90_REROUTE(TryAcquireSRWLockExclusive), X90_REROUTE(ReleaseSRWLockExclusive), X90_REROUTE(AcquireSRWLockShared),
+        X90_REROUTE(TryAcquireSRWLockShared), X90_REROUTE(ReleaseSRWLockShared), X90_REROUTE(EnterCriticalSection),
+        X90_REROUTE(TryEnterCriticalSection), X90_REROUTE(LeaveCriticalSection), X90_REROUTE(GetMessageW), X90_REROUTE(GetMessageA), X90_REROUTE(WaitMessage),
+        X90_REROUTE(MsgWaitForMultipleObjects), X90_REROUTE(MsgWaitForMultipleObjectsEx),
+#undef X90_REROUTE
+        { "WakeByAddressAll", nullptr, RWakeByAddressAll }, // only looked up
+        { "PostThreadMessageW", nullptr, RPostThreadMessageW },
+#ifdef _DLL
+        { "exit", (void*)&HookCrtExit, RCrtExit }, { "_exit", (void*)&HookCrtUExit, RCrtUExit },
+        { "_Exit", (void*)&HookCrtUUExit, RCrtUUExit }, { "quick_exit", (void*)&HookCrtQuickExit, RCrtQuickExit },
+        { "abort", (void*)&HookCrtAbort, RCrtAbort }, { "terminate", (void*)&HookCrtTerminate, RCrtTerminate },
+        { "_beginthreadex", (void*)&HookBeginThreadEx, RBeginThreadEx }, { "_endthreadex", (void*)&HookEndThreadEx, REndThreadEx },
+        { "__stdio_common_vfprintf", (void*)&HookVfprintf, RVfprintf }, { "puts", (void*)&HookPuts, RPuts },
+        { "fputs", (void*)&HookFputs, RFputs }, { "fputc", (void*)&HookFputc, RFputc },
+        { "putchar", (void*)&HookPutchar, RPutchar }, { "fwrite", (void*)&HookFwrite, RFwrite },
+#endif
+    };
+    // What the library itself needs has to be there whether or not this DLL imports it.
+    const HMODULE from[] = { GetModuleHandleW(L"kernel32.dll"), GetModuleHandleW(L"kernelbase.dll"), GetModuleHandleW(L"user32.dll") };
+    for (const Reroute& x : list)
+        for (HMODULE m : from)
+            if (m && !g_real[x.slot]) g_real[x.slot] = (void*)GetProcAddress(m, x.name);
     for (auto* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; d++)
     {
         auto* names = (IMAGE_THUNK_DATA64*)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
@@ -1642,45 +2058,55 @@ __declspec(safebuffers) inline void PatchImports()
         {
             if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
             const char* fn = (const char*)((IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name;
-            void* hook = nullptr;
-            int slot = -1;
-            if (same(fn, "CreateThread")) { hook = (void*)&HookCreateThread; slot = RCreateThread; }
-            else if (same(fn, "ExitProcess")) { hook = (void*)&HookExitProcess; slot = RExitProcess; }
-            else if (same(fn, "TerminateProcess")) { hook = (void*)&HookTerminateProcess; slot = RTerminateProcess; }
-            else if (same(fn, "ExitThread")) { hook = (void*)&HookExitThread; slot = RExitThread; }
-            else if (same(fn, "IsProcessorFeaturePresent")) { hook = (void*)&HookIsProcessorFeaturePresent; slot = RIsProcessorFeaturePresent; }
-            else if (same(fn, "UnhandledExceptionFilter")) { hook = (void*)&HookUnhandledExceptionFilter; slot = RUnhandledExceptionFilter; }
-            else if (same(fn, "SetUnhandledExceptionFilter")) { hook = (void*)&HookSetUnhandledExceptionFilter; slot = RSetUnhandledExceptionFilter; }
-            else if (same(fn, "FreeLibrary")) { hook = (void*)&HookFreeLibrary; slot = RFreeLibrary; }
-            else if (same(fn, "RaiseFailFastException")) { hook = (void*)&HookRaiseFailFastException; slot = RRaiseFailFastException; }
-            else if (same(fn, "GetStdHandle")) { hook = (void*)&HookGetStdHandle; slot = RGetStdHandle; }
-            else if (same(fn, "GetFileType")) { hook = (void*)&HookGetFileType; slot = RGetFileType; }
-            else if (same(fn, "WriteFile")) { hook = (void*)&HookWriteFile; slot = RWriteFile; }
-#ifdef _DLL
-            else if (same(fn, "exit")) { hook = (void*)&HookCrtExit; slot = RCrtExit; }
-            else if (same(fn, "_exit")) { hook = (void*)&HookCrtUExit; slot = RCrtUExit; }
-            else if (same(fn, "_Exit")) { hook = (void*)&HookCrtUUExit; slot = RCrtUUExit; }
-            else if (same(fn, "quick_exit")) { hook = (void*)&HookCrtQuickExit; slot = RCrtQuickExit; }
-            else if (same(fn, "abort")) { hook = (void*)&HookCrtAbort; slot = RCrtAbort; }
-            else if (same(fn, "terminate")) { hook = (void*)&HookCrtTerminate; slot = RCrtTerminate; }
-            else if (same(fn, "_beginthreadex")) { hook = (void*)&HookBeginThreadEx; slot = RBeginThreadEx; }
-            else if (same(fn, "__stdio_common_vfprintf")) { hook = (void*)&HookVfprintf; slot = RVfprintf; }
-            else if (same(fn, "puts")) { hook = (void*)&HookPuts; slot = RPuts; }
-            else if (same(fn, "fputs")) { hook = (void*)&HookFputs; slot = RFputs; }
-            else if (same(fn, "fputc")) { hook = (void*)&HookFputc; slot = RFputc; }
-            else if (same(fn, "putchar")) { hook = (void*)&HookPutchar; slot = RPutchar; }
-            else if (same(fn, "fwrite")) { hook = (void*)&HookFwrite; slot = RFwrite; }
-#endif
-            if (!hook) continue;
-            if (!g_real[slot]) g_real[slot] = (void*)iat->u1.Function;
+            const Reroute* x = nullptr;
+            for (const Reroute& e : list) if (e.hook && same(fn, e.name)) { x = &e; break; }
+            if (!x) continue;
+            g_real[x->slot] = (void*)iat->u1.Function;
             DWORD old;
             if (VirtualProtect(&iat->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &old))
             {
-                iat->u1.Function = (ULONGLONG)hook;
+                iat->u1.Function = (ULONGLONG)x->hook;
                 VirtualProtect(&iat->u1.Function, sizeof(ULONGLONG), old, &old);
             }
         }
     }
+}
+
+// One gate's code: count in, call `fn` unless the gate is closed (then return 0), count out.
+__declspec(safebuffers) inline void* WriteGate(uint8_t* at, void* fn, GateKind kind)
+{
+    uint8_t* p = at;
+    auto bytes = [&](std::initializer_list<uint8_t> xs) { for (uint8_t x : xs) *p++ = x; };
+    auto imm = [&](const volatile void* v) { for (int i = 0; i < 8; i++) *p++ = (uint8_t)((uint64_t)v >> (8 * i)); };
+    bytes({ 0x48, 0xB8 }); imm(&g_gates[kind].inside); // mov rax, &inside
+    bytes({ 0xF0, 0xFF, 0x00 });                       // lock inc dword [rax]
+    bytes({ 0x83, 0x78, 0xFC, 0x00 });                 // cmp dword [rax-4], 0  (closed)
+    bytes({ 0x75, 0x16 });                             // jne out
+    bytes({ 0x48, 0x83, 0xEC, 0x28 });                 // sub rsp, 28h
+    bytes({ 0x48, 0xB8 }); imm(fn);                    // mov rax, fn
+    bytes({ 0xFF, 0xD0 });                             // call rax
+    bytes({ 0x48, 0x83, 0xC4, 0x28 });                 // add rsp, 28h
+    bytes({ 0xEB, 0x02 });                             // jmp done
+    bytes({ 0x31, 0xC0 });                             // out: xor eax, eax
+    bytes({ 0x48, 0xB9 }); imm(&g_gates[kind].inside); // done: mov rcx, &inside
+    bytes({ 0xF0, 0xFF, 0x09, 0xC3 });                 // lock dec dword [rcx]; ret
+    return at;
+}
+
+// The memory that stays when this DLL goes, and the events that end its waits. Before the C runtime starts.
+__declspec(safebuffers) inline bool MakeGates()
+{
+    uint8_t* mem = (uint8_t*)VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_userStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!mem || !g_stopEvent || !g_userStopEvent) return false;
+    g_gates = (Gate*)mem;
+    g_threadGate = WriteGate(mem + 0x1000, (void*)&ThreadStart, GateThread);
+    g_vehGate = WriteGate(mem + 0x1080, (void*)&Veh, GateVeh);
+    DWORD old;
+    if (!VirtualProtect(mem + 0x1000, 0x1000, PAGE_EXECUTE_READ, &old)) return false;
+    FlushInstructionCache(GetCurrentProcess(), mem + 0x1000, 0x1000);
+    return true;
 }
 
 inline void OnTerminate()
@@ -1709,7 +2135,7 @@ inline void __cdecl OnPurecall()
 inline void InstallProcessHandlers()
 {
     g_crtReady = 1;
-    g_veh = AddVectoredExceptionHandler(0, Veh);
+    g_veh = AddVectoredExceptionHandler(0, (PVECTORED_EXCEPTION_HANDLER)g_vehGate);
 #ifndef _DLL // a small DLL's C runtime is the game's: these are process-wide, so they'd change the game's handling too
     signal(SIGABRT, OnAbortSignal);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -1723,51 +2149,60 @@ inline void InstallProcessHandlers()
 
 constexpr ULONGLONG kHangMs = 3000;
 
-inline bool TryBreak(ThreadRec& r, Guard* g)
+// Puts a thread that is running your code back to its innermost guard, with `why`. Only while it is in this
+// DLL's code (not inside the game or Windows, where it may hold a lock) and not inside one of our own locks.
+// `want`: only if that is still the guard it runs under.
+inline bool BreakOut(ThreadRec& r, HANDLE th, long why, const Guard* want)
 {
-    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, (DWORD)r.tid);
-    if (!th) return false;
     bool done = false;
-    if (SuspendThread(th) != (DWORD)-1)
-    {
-        CONTEXT cx;
-        cx.ContextFlags = CONTEXT_CONTROL;
-        // Only while it is in this DLL's code (not inside the game or Windows, where it may hold a
-        // lock) and not inside one of our own locks.
-        if (GetThreadContext(th, &cx) && r.top == g && g->hook && !r.noBreak && !r.inVeh &&
-            GetTickCount64() - g->start >= kHangMs && InThisDll(cx.Rip))
+    if (SuspendThread(th) == (DWORD)-1) return false;
+    CONTEXT cx;
+    cx.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext(th, &cx) && InThisDll(cx.Rip) && !r.noBreak && !r.inVeh)
+        if (Guard* g = r.top; g && (!want || g == want))
         {
             CONTEXT to;
             memcpy(&to, &g->resume, sizeof(CONTEXT));
             to.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
             g->code = 0;
-            g->tripped = TripHang;
+            g->tripped = why;
             done = SetThreadContext(th, &to) != 0;
             if (!done) g->tripped = TripNone;
         }
-        ResumeThread(th);
-    }
+    ResumeThread(th);
+    return done;
+}
+
+inline bool TryBreak(ThreadRec& r, Guard* g)
+{
+    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, (DWORD)r.tid);
+    if (!th) return false;
+    const bool done = BreakOut(r, th, TripHang, g);
     CloseHandle(th);
     return done;
 }
 
-inline void ReclaimIfGone(ThreadRec& r)
+inline bool ThreadGone(DWORD tid)
 {
-    const LONG tid = r.tid;
-    if (!tid || r.top) return;
-    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)tid);
-    bool gone = false;
-    if (!h) gone = GetLastError() == ERROR_INVALID_PARAMETER;
-    else
-    {
-        DWORD code = 0;
-        gone = GetExitCodeThread(h, &code) && code != STILL_ACTIVE;
-        CloseHandle(h);
-    }
-    if (gone) InterlockedCompareExchange(&r.tid, 0, tid);
+    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;
+    DWORD code = 0;
+    const bool gone = GetExitCodeThread(h, &code) && code != STILL_ACTIVE;
+    CloseHandle(h);
+    return gone;
 }
 
-// One pass: stops hung HOOKs; true if any guard is running.
+// Frees the record of a thread that ended without coming back out of this DLL (TerminateThread), and
+// counts it out of the gates it was in.
+inline void ForgetThread(ThreadRec& r, LONG tid)
+{
+    const long own = r.own, hooks = r.hooks;
+    if (InterlockedCompareExchange(&r.tid, 0, tid) != tid) return;
+    if (own) InterlockedDecrement(&g_gates[GateThread].inside);
+    if (hooks) InterlockedExchangeAdd(&g_gates[GateHook].inside, -hooks);
+}
+
+// One pass: stops what has hung; true if any guard is running.
 inline bool WatchOnce(bool sweep)
 {
     bool busy = false;
@@ -1777,39 +2212,132 @@ inline bool WatchOnce(bool sweep)
         for (int i = 0; i < kThreads; i++)
         {
             ThreadRec& r = g_threads[i];
-            if (!r.tid) continue;
+            const LONG tid = r.tid;
+            if (!tid) continue;
+            if (sweep && ThreadGone((DWORD)tid)) { ForgetThread(r, tid); continue; }
             Guard* g = r.top;
-            if (!g)
-            {
-                if (sweep) ReclaimIfGone(r);
-                continue;
-            }
+            if (!g) continue;
             busy = true;
-            if (g->hook && now - g->start >= kHangMs && !r.noBreak && !r.inVeh) TryBreak(r, g);
+            const ULONGLONG end = g->deadline;
+            if (end && now >= end && !r.noBreak && !r.inVeh) TryBreak(r, g);
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
     return busy;
 }
 
+// Waits `ms` on one of the library's own threads; false when this DLL is unloading.
+inline bool Nap(DWORD ms)
+{
+    return ((decltype(&WaitForSingleObject))g_real[RWaitForSingleObject])(g_stopEvent, ms) == WAIT_TIMEOUT && !g_stopping;
+}
+
+// Ends the threads your code started and the main it is in (see EndThreads).
+inline bool Retire();
+
 inline DWORD WINAPI Watchdog(LPVOID)
 {
     ULONGLONG lastSweep = GetTickCount64(), retiredAt = 0;
-    for (;;)
+    bool ended = false;
+    while (Nap(100))
     {
-        Nap(g_own[1], 100);
         const ULONGLONG now = GetTickCount64();
         const bool sweep = now - lastSweep >= 5000;
         if (sweep) lastSweep = now;
         const bool busy = WatchOnce(sweep);
-        // A newer build took over: once nothing of this one has run for a while, stop watching.
+        // A newer build took over, or x90 stopped the script. The worker sees that too, unless it is in a
+        // main that doesn't return. Once nothing of this build has run for a while, stop watching.
         cpphookipc::Block* b = g_block;
-        if (b && b->loadGen != g_loadGen)
+        if (b && (b->loadGen != g_loadGen || b->stop || ended))
         {
+            if (!ended) ended = Retire();
             if (!retiredAt) retiredAt = now;
-            if (!busy && now - retiredAt >= 10000) { g_own[1].quiet = 2; return 0; }
+            if (!busy && now - retiredAt >= 10000) return 0;
         }
     }
+    return 0;
+}
+
+// ---- ending threads
+
+// Does this thread hold Windows' loader lock (it is loading or unloading a DLL)?
+inline bool HoldsLoaderLock(DWORD tid)
+{
+    const auto* lock = *(const CRITICAL_SECTION* const*)((const uint8_t*)__readgsqword(0x60) + 0x110); // PEB::LoaderLock
+    return lock && lock->OwningThread == (HANDLE)(ULONG_PTR)tid;
+}
+
+// Helps one thread of this DLL (or a game thread in a HOOK) out of your code. Waits end by themselves
+// (see above) or are woken here; `force` also breaks into loops; `kill` ends it, for one that is stuck in
+// someone else's code - never a game thread.
+inline void HelpOut(ThreadRec& r, LONG tid, bool force, bool kill)
+{
+    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_TERMINATE | SYNCHRONIZE |
+                               THREAD_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)tid);
+    if (!th)
+    {
+        if (GetLastError() == ERROR_INVALID_PARAMETER) ForgetThread(r, tid);
+        return;
+    }
+    const auto wait = (decltype(&WaitForSingleObject))g_real[RWaitForSingleObject];
+    if (wait(th, 0) == WAIT_OBJECT_0) ForgetThread(r, tid);
+    else
+    {
+        if (void* at = r.waitAddr; at && g_real[RWakeByAddressAll]) ((void(WINAPI*)(PVOID))g_real[RWakeByAddressAll])(at);
+        if (void* cv = r.waitCv)
+        {
+            __try { WakeAllConditionVariable((PCONDITION_VARIABLE)cv); }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        if (r.waitMsg && g_real[RPostThreadMessageW])
+            ((decltype(&PostThreadMessageW))g_real[RPostThreadMessageW])((DWORD)tid, WM_NULL, 0, 0);
+        if (force && r.own) CancelSynchronousIo(th); // stuck reading a pipe, say
+        // A loop that spends its time in calls is only now and then in this DLL's code: a few tries.
+        for (int i = 0; force && i < 20 && r.tid == tid && r.top && !BreakOut(r, th, TripStop, nullptr); i++) SwitchToThread();
+        if (kill && r.own && r.tid == tid && !r.noBreak && !HoldsLoaderLock((DWORD)tid) && TerminateThread(th, 1))
+        {
+            wait(th, 1000);
+            ForgetThread(r, tid);
+            Print("[A thread of this DLL didn't stop in time and was ended.]\n");
+        }
+    }
+    CloseHandle(th);
+}
+
+constexpr ULONGLONG kStopLoopsMs = 300; // how long a loop gets to reach a wait before it's broken into
+
+// Ends your code: the threads it started and what the worker runs of it (main). `all`: the library's own
+// threads too, and one that is stuck in a call that doesn't return is ended by force. False if something
+// is still running.
+inline bool EndThreads(bool all)
+{
+    const DWORD self = GetCurrentThreadId();
+    const ULONGLONG began = GetTickCount64(), killAfter = g_loaderLock ? 1000 : 3000;
+    for (;;)
+    {
+        const ULONGLONG spent = GetTickCount64() - began;
+        long mine = 0;
+        bool any = false;
+        for (ThreadRec& r : g_threads)
+        {
+            const LONG tid = r.tid;
+            if (!tid || !r.own) continue;
+            if ((DWORD)tid == self) { mine = 1; continue; }
+            if (!all && r.own != 2 && !r.top) continue;
+            any = true;
+            HelpOut(r, tid, spent >= kStopLoopsMs, all && spent >= killAfter);
+        }
+        if (all ? g_gates[GateThread].inside <= mine : !any) return true;
+        if (spent >= killAfter + 2000) return false;
+        RealSleep(1);
+    }
+}
+
+inline bool Retire()
+{
+    InterlockedExchange(&g_userStopping, 1);
+    SetEvent(g_userStopEvent);
+    return EndThreads(false);
 }
 
 // ---- before the C runtime: reporting a failure while the DLL loads or unloads
@@ -1845,6 +2373,7 @@ __declspec(safebuffers) inline void StartupFailed(DWORD reason, long trip, DWORD
                                                     "constructor (before any HOOK or OnRun): "
                                                   : "[Your code failed while the DLL was unloading, in a global variable's destructor: ");
         if (trip == TripExit) RawAppend(b, "it tried to end the game, which was refused");
+        else if (trip == TripHang) RawAppend(b, "it didn't finish within 3 seconds");
         else if (trip == TripAbort && !code) RawAppend(b, "abort() or std::terminate");
         else { RawAppend(b, "exception "); RawAppend(b, hex); }
         RawAppend(b, reason == DLL_PROCESS_ATTACH ? ". This build was not loaded; the game keeps running.]\n" : ". The game keeps running.]\n");
@@ -1853,6 +2382,7 @@ __declspec(safebuffers) inline void StartupFailed(DWORD reason, long trip, DWORD
     __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 } // namespace shield
+using shield::CreateRemoteThread;
 
 // ------------------------------------------------------------------------------------- HOOK dispatch
 
@@ -1927,9 +2457,10 @@ inline void CallHook(void* p) { HookCall* h = (HookCall*)p; h->fn(*h->c); }
 inline void DispatchHook(int site, Context* c);
 extern "C" inline void memhook_Dispatch(int site, Context* c)
 {
-    InterlockedIncrement(&shield::g_inside);
-    if (!shield::g_unloading) DispatchHook(site, c); // unloading: the game's own code runs (action 0)
-    InterlockedDecrement(&shield::g_inside);
+    shield::ThreadRec* r = shield::Rec();
+    if (r) r->hooks++;
+    DispatchHook(site, c);
+    if (r) r->hooks--;
 }
 
 inline void DispatchHook(int site, Context* c)
@@ -1947,11 +2478,11 @@ inline void DispatchHook(int site, Context* c)
     const Context before = *c; // a failure undoes the register edits made before it
     shield::Guard g;
     HookCall call{ fn, c };
-    const long trip = shield::RunGuarded(&g, CallHook, &call, 1);
+    const long trip = shield::RunGuarded(&g, CallHook, &call, 1, shield::kHangMs);
     if (trip)
     {
         *c = before;
-        HookFailed(site, trip, g.code);
+        if (trip != shield::TripStop) HookFailed(site, trip, g.code);
         return;
     }
     if (g_failStreak[site]) g_failStreak[site] = 0;
@@ -1970,8 +2501,9 @@ inline void DispatchHook(int site, Context* c)
 
 // Builds the executable thunk a hook site's detour jumps to (MSVC x64 has no naked functions, so it
 // is machine code). It keeps a frame in rbp and aligns rsp to 16 (sites can be mid-function); saves
-// every GP register, the flags and all of xmm0-15 into a Context; calls Dispatch(site, &ctx); loads
-// the (possibly edited) registers back; then, by ctx.action, jumps to `trampoline` (the hooked
+// every GP register, the flags and all of xmm0-15 into a Context; calls Dispatch(site, &ctx) unless the
+// DLL is unloading (the thunk is a gate: see the shield, and it is never freed); loads the (possibly
+// edited) registers back; then, by ctx.action, jumps to `trampoline` (the hooked
 // instruction and the rest of the stolen code, then back), jumps to `skipTo` (the stolen code after
 // the hooked instruction, then back), or returns to the caller. Flags are restored last.
 inline void* BuildThunk(int site, uint64_t trampoline, uint64_t skipTo)
@@ -2013,10 +2545,18 @@ inline void* BuildThunk(int site, uint64_t trampoline, uint64_t skipTo)
     emit({ 0x48, 0xC7 }); rspMem(0, O_action); imm32(0); // ctx.action = 0
     for (int x = 0; x < 16; x++) xmmSave(x, O_xmm + x * 16);
 
+    const uint64_t inside = (uint64_t)&shield::g_gates[shield::GateHook].inside;
+    emit({ 0x48, 0xB8 }); imm64(inside);               // mov rax, &inside
+    emit({ 0xF0, 0xFF, 0x00 });                        // lock inc dword [rax]
+    emit({ 0x83, 0x78, 0xFC, 0x00 });                  // cmp dword [rax-4], 0  (closed)
+    const size_t jClosed = jcc(0x85);                  // jne -> closed
     emit({ 0xB9 }); imm32((uint32_t)site);             // mov ecx, site
     emit({ 0x48, 0x8D, 0x54, 0x24, (uint8_t)C });      // lea rdx, [rsp+C]
     emit({ 0x48, 0xB8 }); imm64((uint64_t)&memhook_Dispatch);
     emit({ 0xFF, 0xD0 });                              // call rax
+    land(jClosed);
+    emit({ 0x48, 0xB8 }); imm64(inside);               // mov rax, &inside
+    emit({ 0xF0, 0xFF, 0x08 });                        // lock dec dword [rax]
 
     for (int x = 0; x < 16; x++) xmmLoad(x, O_xmm + x * 16);
     load(rax, reg(rbp)); emit({ 0x48, 0x89, 0x45, 0x00 }); // [rbp] = ctx.rbp (popped back below)
@@ -2139,6 +2679,70 @@ inline const unsigned kRecipeCount = 0;
 
 struct Patched { uint8_t* at; uint32_t len; const unsigned char* original; uint8_t* cave; bool armed; };
 inline Patched g_patched[cpphookipc::kMaxSites];
+
+// Holds every other thread of the game still while its code is changed, so none runs half-written
+// instructions. No locks and no memory from the heap in here: a held thread may own any of them.
+struct HoldThreads
+{
+    static constexpr int kMax = 2048;
+    static HANDLE* List() { static HANDLE list[kMax]; return list; } // one user at a time (the worker, then the unload)
+    int n = 0;
+    HoldThreads()
+    {
+        using Next = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+        static const Next next = (Next)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread");
+        if (!next) return;
+        const DWORD self = GetCurrentThreadId();
+        HANDLE at = nullptr, h = nullptr;
+        while (n < kMax && next(GetCurrentProcess(), at, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &h) >= 0)
+        {
+            const bool drop = at && (n == 0 || List()[n - 1] != at);
+            if (drop) CloseHandle(at); // not one we hold: only needed to find the next
+            at = h;
+            if (GetThreadId(h) != self && SuspendThread(h) != (DWORD)-1) List()[n++] = h;
+        }
+        if (at && (n == 0 || List()[n - 1] != at)) CloseHandle(at);
+    }
+    // Is one of them in the middle of [at, at + len) (past its first byte)?
+    bool AnyInside(const uint8_t* at, size_t len) const
+    {
+        for (int i = 0; i < n; i++)
+        {
+            CONTEXT cx;
+            cx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(List()[i], &cx) && cx.Rip > (DWORD64)at && cx.Rip < (DWORD64)at + len) return true;
+        }
+        return false;
+    }
+    ~HoldThreads()
+    {
+        for (int i = 0; i < n; i++) { ResumeThread(List()[i]); CloseHandle(List()[i]); }
+    }
+    HoldThreads(const HoldThreads&) = delete;
+    HoldThreads& operator=(const HoldThreads&) = delete;
+};
+
+// Writes `len` bytes over the game's code once no thread is in the middle of them.
+inline bool PatchCode(uint8_t* at, const void* bytes, uint32_t len)
+{
+    DWORD old;
+    if (!VirtualProtect(at, len, PAGE_EXECUTE_READWRITE, &old)) return false;
+    for (int attempt = 0;; attempt++)
+    {
+        {
+            HoldThreads hold;
+            if (attempt >= 50 || !hold.AnyInside(at, len))
+            {
+                memcpy(at, bytes, len);
+                break;
+            }
+        }
+        shield::RealSleep(1);
+    }
+    VirtualProtect(at, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, len);
+    return true;
+}
 
 // Executable memory within reach of a rel32 from `anchor`, or null.
 inline uint8_t* AllocNear(uint64_t anchor, size_t size)
@@ -2266,26 +2870,16 @@ inline void Arm(cpphookipc::Block* b)
         const int64_t rel = (int64_t)(uint64_t)p.cave - (int64_t)((uint64_t)p.at + 5);
         if (rel >= INT32_MIN && rel <= INT32_MAX) { const int32_t r32 = (int32_t)rel; jmp[0] = 0xE9; memcpy(jmp + 1, &r32, 4); }
         else { const uint64_t to = (uint64_t)p.cave; jmp[0] = 0xFF; jmp[1] = 0x25; memset(jmp + 2, 0, 4); memcpy(jmp + 6, &to, 8); }
-        if (!VirtualProtect(p.at, p.len, PAGE_EXECUTE_READWRITE, &old)) continue;
-        memcpy(p.at, jmp, p.len);
-        VirtualProtect(p.at, p.len, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), p.at, p.len);
-        p.armed = true;
+        p.armed = PatchCode(p.at, jmp, p.len);
     }
 }
 
-// FreeLibrary: put the game's code back (the caves stay, in case a thread is still in one).
+// Unloading: put the game's code back (the caves stay, in case a thread is still in one).
 inline void Disarm()
 {
     for (Patched& p : g_patched)
     {
-        if (!p.armed) continue;
-        DWORD old;
-        if (!VirtualProtect(p.at, p.len, PAGE_EXECUTE_READWRITE, &old)) continue;
-        memcpy(p.at, p.original, p.len);
-        VirtualProtect(p.at, p.len, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), p.at, p.len);
-        p.armed = false;
+        if (p.armed && PatchCode(p.at, p.original, p.len)) p.armed = false;
     }
 }
 
@@ -2325,6 +2919,19 @@ inline cpphookipc::Block* Begin()
 inline HANDLE g_menuMap = nullptr;
 #ifdef MEMHOOK_HAS_MENU
 inline overlayipc::Block* g_menu = nullptr;
+inline wchar_t g_menuFile[64] = {}; // the agent's file name
+
+// The agent unhooks and frees itself when told to stop. True once it's out of the game.
+inline bool WaitMenuGone(const wchar_t* file, DWORD ms)
+{
+    const ULONGLONG began = GetTickCount64();
+    while (GetModuleHandleW(file))
+    {
+        if (GetTickCount64() - began >= ms) return false;
+        shield::RealSleep(10);
+    }
+    return true;
+}
 #endif
 inline void StartMenu()
 {
@@ -2344,6 +2951,9 @@ inline void StartMenu()
     const bool existed = map && GetLastError() == ERROR_ALREADY_EXISTS;
     auto* b = map ? (overlayipc::Block*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(overlayipc::Block)) : nullptr;
     if (!b) { if (map) CloseHandle(map); return; }
+    // The menu of the build before this one may still be closing.
+    if (existed && b->magic == overlayipc::kMagic && b->stop)
+        for (int i = 0; i < 300 && !b->gone && !shield::g_stopping; i++) shield::RealSleep(10);
     if (existed && b->magic == overlayipc::kMagic && b->version == overlayipc::kVersion && b->ready && !b->gone && !b->stop)
     {
         Print("[The in-game menu is off: x90's overlay is already in this game. Use x90's Script GUI instead.]\n");
@@ -2396,10 +3006,14 @@ inline void StartMenu()
     if (unpacked && GetTempPathW(MAX_PATH, file))
     {
         const size_t len = wcslen(file);
-        for (int attempt = 0; attempt < 2 && !written; attempt++)
+        for (int attempt = 0; attempt < 10 && !written; attempt++)
         {
             if (!attempt) swprintf(file + len, 64, L"x90_menu_%llu.dll", (unsigned long long)raw);
-            else swprintf(file + len, 64, L"x90_menu_%llu_%lu.dll", (unsigned long long)raw, GetCurrentProcessId());
+            else swprintf(file + len, 64, L"x90_menu_%llu_%lu_%d.dll", (unsigned long long)raw, GetCurrentProcessId(), attempt);
+            // One that couldn't unload (something hooked the game on top of it) stays: loading the same
+            // file again wouldn't start it, so this one gets a name of its own.
+            if (!WaitMenuGone(file + len, attempt ? 0 : 1500)) continue;
+            wcscpy_s(g_menuFile, file + len);
             WIN32_FILE_ATTRIBUTE_DATA fa;
             if (GetFileAttributesExW(file, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == (DWORD)raw && !fa.nFileSizeHigh)
             { written = true; break; } // already there from an earlier load
@@ -2428,12 +3042,21 @@ inline void StartMenu()
 #endif
 }
 
-// Unloading: the menu agent unhooks and unloads itself once this DLL is gone.
-inline void StopMenu()
+// Unloading: the menu agent unhooks and unloads itself. `wait`: until it has, so the next load can start it again.
+inline void StopMenu(bool wait)
 {
 #ifdef MEMHOOK_HAS_MENU
-    if (g_menu) { g_menu->menu = 0; g_menu->stop = 1; UnmapViewOfFile(g_menu); g_menu = nullptr; }
+    if (g_menu)
+    {
+        g_menu->menu = 0;
+        g_menu->stop = 1;
+        UnmapViewOfFile(g_menu);
+        g_menu = nullptr;
+        if (wait) WaitMenuGone(g_menuFile, 2000);
+    }
     if (g_menuMap) { CloseHandle(g_menuMap); g_menuMap = nullptr; }
+#else
+    (void)wait;
 #endif
 }
 } // namespace alone
@@ -2446,7 +3069,7 @@ inline DWORD WorkerBody()
     // x90 creates the mapping before injecting us, so it's there at once; the short retry only covers
     // a slow start. Without it another tool loaded us, and the HOOKs go in by themselves right after.
     HANDLE map = nullptr;
-    for (int i = 0; i < 20 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map) shield::Nap(shield::g_own[0], 10); }
+    for (int i = 0; i < 20 && !map; i++) { map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name); if (!map && !shield::Nap(10)) return 0; }
     Block* blk = nullptr;
     if (map)
     {
@@ -2463,7 +3086,7 @@ inline DWORD WorkerBody()
         }
     }
     if (!blk && !(blk = alone::Begin())) return 0; // another tool loaded this DLL: it hooks by itself
-    if (shield::g_unloading) return 0; // unloaded while it was starting
+    if (shield::g_stopping) return 0; // unloaded while it was starting
     {
         uint32_t n = blk->siteCount;
         if (n > kMaxSites) n = kMaxSites;
@@ -2512,25 +3135,23 @@ inline DWORD WorkerBody()
                           : "[HOOK(\"%s\") on line %d is not hooked: write its address as a plain string literal.]\n",
                   g_hooks[h].expr, g_hooks[h].line);
     if (HasMain() && HasOnRun()) Print("[The code has both main and OnRun: Run (F6) calls main, so OnRun never runs.]\n");
-    if (shield::g_unloading) return 0;
+    if (shield::g_stopping) return 0;
     if (g_alone) alone::Arm(blk);
     blk->ready = 1;
-    {
-        // Started directly (not through the thread guard), and counted as stoppable until it runs: an
-        // unload that comes before it gets going stops it before it touches anything.
-        using namespace shield;
-        const auto create = g_real[RCreateThread] ? (decltype(&CreateThread))g_real[RCreateThread] : &CreateThread;
-        g_own[1].quiet = 1;
-        g_own[1].h = create(nullptr, 0, Watchdog, nullptr, 0, nullptr);
-    }
+    if (HANDLE dog = shield::StartThread(nullptr, 0, shield::Watchdog, nullptr, 0, nullptr, 1, 0)) CloseHandle(dog);
 
     // Runs blk->args: the two reserved switch commands, else main / OnRun.
     auto runArgs = [&]() {
         // Cheat-table scripts are switched with two reserved commands; anything else is OnRun.
-        const char* which = !strcmp(blk->args, "@x90:enable") ? "OnEnable" : !strcmp(blk->args, "@x90:disable") ? "OnDisable"
-                          : HasMain() ? "main" : "OnRun";
+        const bool enable = !strcmp(blk->args, "@x90:enable"), disable = !strcmp(blk->args, "@x90:disable");
+        const char* which = enable ? "OnEnable" : disable ? "OnDisable" : HasMain() ? "main" : "OnRun";
+        // g_enabled tells an unload whether there is an OnDisable to run.
+        if (enable && InterlockedExchange(&shield::g_enabled, 1) == 3) { shield::g_enabled = 3; return; }
+        if (disable && InterlockedCompareExchange(&shield::g_enabled, 0, 2) == 3) return;
         shield::Guard guard;
         const long trip = shield::RunGuarded(&guard, CallRun, (void*)blk->args, 0);
+        if (enable) InterlockedCompareExchange(&shield::g_enabled, 2, 1);
+        if (trip == shield::TripStop) return;
         if (trip == shield::TripExit && !strcmp(which, "main"))
             Print("[main called exit(): that would end the game, so it just stops main here. Use return instead.]\n");
         else if (trip)
@@ -2543,7 +3164,7 @@ inline DWORD WorkerBody()
     {
         shield::Guard guard;
         const long trip = shield::RunGuarded(&guard, CallSetUpMenu, nullptr, 0);
-        if (trip)
+        if (trip && trip != shield::TripStop)
         {
             char why[200];
             Print("[SetUpMenu stopped: %s. The game keeps running.]\n", shield::Describe(trip, guard.code, why, sizeof(why)));
@@ -2551,21 +3172,19 @@ inline DWORD WorkerBody()
     }
     if (g_alone)
     {
-        // Nobody to press Run or switch the script on: do both once, now.
-        if (shield::g_unloading) return 0;
+        // Nobody to press Run or switch the script on: do both once, now. (OnDisable runs on unload.)
+        if (shield::g_stopping) return 0;
         alone::StartMenu();
         strcpy_s(blk->args, "@x90:enable");
         runArgs();
-        if (HasMain() || HasOnRun()) { blk->args[0] = 0; runArgs(); }
+        if ((HasMain() || HasOnRun()) && !shield::g_stopping) { blk->args[0] = 0; runArgs(); }
         // Then keep the menu and the variables tied to it in step.
-        for (;;)
-        {
-            SyncBindings();
-            shield::Nap(shield::g_own[0], 5);
-        }
+        do SyncBindings(); while (shield::Nap(5));
+        return 0;
     }
 
     uint32_t seen = blk->runGen;
+    blk->runAck = seen; // what an earlier build was still running ends with it
     while (!blk->stop && blk->loadGen == myGen)
     {
         uint32_t g = blk->runGen;
@@ -2573,46 +3192,64 @@ inline DWORD WorkerBody()
         {
             seen = g;
             runArgs();
-            blk->runAck = g;
+            if (blk->loadGen == myGen) blk->runAck = g;
         }
         SyncBindings();
-        shield::Nap(shield::g_own[0], 5);
+        if (!shield::Nap(5)) return 0;
     }
+    // Retired: a newer build took over, or x90 stopped the script. This DLL stays loaded, but the threads
+    // your code started don't run on beside the new build's.
+    shield::Retire();
     return 0;
 }
 
-inline DWORD WINAPI Worker(LPVOID)
-{
-    WorkerBody();
-    shield::g_own[0].quiet = 2;
-    return 0;
-}
+inline DWORD WINAPI Worker(LPVOID) { return WorkerBody(); }
 
-// DLL_PROCESS_DETACH from FreeLibrary (an injector's Unload): the game keeps running without this
-// DLL's code, so nothing may still lead into it.
-inline void UnloadSelf()
+inline void CallOnDisable(void*) { OnDisable(); }
+
+// Gets this DLL ready to be freed while the game keeps running: nothing runs in it or leads into it any
+// more. False if a game thread is still in one of your HOOKs, in a call that doesn't return (a message
+// box, say): the HOOKs are off by then, and calling it again carries on. In DllMain (`loaderLock`), where
+// the DLL goes away whatever it returns, it waits for that instead.
+inline bool shield::Shutdown(bool loaderLock)
 {
-    using namespace shield;
-    InterlockedExchange(&g_unloading, 1);
-    if (g_veh) { RemoveVectoredExceptionHandler(g_veh); g_veh = nullptr; }
-    // This DLL's own threads first (so the worker can't arm a HOOK or start the watchdog after this):
-    // each is stopped while it sleeps between rounds or once it is done, when it holds no lock. One
-    // still busy in your main / OnEnable gets 3 s.
-    const DWORD self = GetCurrentThreadId();
-    for (OwnThread& t : g_own)
+    static volatile long busy = 0;
+    while (InterlockedCompareExchange(&busy, 1, 0) != 0) RealSleep(1);
+    ThreadRec* self = Rec();
+    if (self) self->noStop = 1;
+    auto done = [&](bool ok) {
+        if (self && !ok) self->noStop = 0;
+        InterlockedExchange(&busy, 0);
+        return ok;
+    };
+    g_loaderLock = loaderLock;
+    if (g_down == 2) return done(true);
+    g_down = 1;
+
+    // OnDisable first, if OnEnable ran, with everything still in place: it may tell your threads to stop and
+    // wait for them. An OnEnable that is still running gets a second.
+    for (const ULONGLONG began = GetTickCount64();;)
     {
-        if (!t.h) continue;
-        for (int i = 0; i < 600; i++)
-        {
-            if (WaitForSingleObject(t.h, 0) == WAIT_OBJECT_0 || GetThreadId(t.h) == self) break;
-            if (SuspendThread(t.h) == (DWORD)-1) break;
-            if (t.quiet) { TerminateThread(t.h, 0); break; } // stays suspended until it's gone
-            ResumeThread(t.h);
-            Sleep(5);
-        }
-        CloseHandle(t.h);
-        t.h = nullptr;
+        const long was = InterlockedCompareExchange(&g_enabled, 3, 0) == 0 ? 0 : InterlockedCompareExchange(&g_enabled, 3, 2);
+        if (was == 0 || was == 3) break;
+        if (was == 1 && GetTickCount64() - began < 1000 && !(self && self->own)) { RealSleep(1); continue; }
+        InterlockedExchange(&g_enabled, 3);
+        Guard g;
+        const long trip = RunGuarded(&g, CallOnDisable, nullptr, 0, kHangMs);
+        char why[200];
+        if (trip) Print("[OnDisable stopped: %s. The game keeps running.]\n", Describe(trip, g.code, why, sizeof(why)));
+        break;
     }
+
+    // From here on HOOKs aren't run any more (the game's own code is), and this DLL's threads end.
+    InterlockedExchange(&g_gates[GateHook].closed, 1);
+    InterlockedExchange(&g_gates[GateThread].closed, 1);
+    g_userStopping = 1;
+    InterlockedExchange(&g_stopping, 1);
+    SetEvent(g_userStopEvent);
+    SetEvent(g_stopEvent);
+    bool ok = EndThreads(true); // the worker too, so nothing puts a HOOK in after this
+
     // Each HOOK's cave jumps straight to the game's own code again, unless a newer build took the slot.
     for (uint32_t i = 0; i < g_siteCount; i++)
     {
@@ -2625,13 +3262,49 @@ inline void UnloadSelf()
         VirtualProtect((void*)slot, 8, old, &old);
     }
     if (g_alone) alone::Disarm(); // and the game's code is back as it was
-    if (g_alone) alone::StopMenu();
-    // Game threads already in a HOOK finish it (up to 3 s); one that just passed a slot reaches the
-    // dispatch, sees g_unloading and goes on to the game's code.
-    for (int i = 0; i < 3000 && g_inside; i++) Sleep(1);
-    Sleep(10);
+    if (g_alone) alone::StopMenu(!loaderLock);
+
+    // The game's threads still in a HOOK: one that waits is woken, one that loops is broken out of.
+    const ULONGLONG began = GetTickCount64();
+    while (g_gates[GateHook].inside > 0)
+    {
+        const ULONGLONG spent = GetTickCount64() - began;
+        for (ThreadRec& r : g_threads)
+            if (const LONG tid = r.tid; tid && r.hooks) HelpOut(r, tid, spent >= kStopLoopsMs, false);
+        if (spent >= 3000 && !loaderLock) { ok = false; break; }
+        RealSleep(1);
+    }
+    if (!ok)
+    {
+        Print("[Can't unload yet: %s, in a call that hasn't returned. The HOOKs are off; try again once it has.]\n",
+              g_gates[GateHook].inside > 0 ? "one of the game's threads is still in a HOOK" : "a thread of this DLL is still busy");
+        return done(false);
+    }
+    if (g_veh)
+    {
+        RemoveVectoredExceptionHandler(g_veh);
+        g_veh = nullptr;
+        InterlockedExchange(&g_gates[GateVeh].closed, 1);
+        while (g_gates[GateVeh].inside > 0) RealSleep(1); // it never waits
+    }
     if (g_alone) Print("[x90 script unloaded: the game's code is back as it was]\n");
-    if (g_aloneLog != INVALID_HANDLE_VALUE) { CloseHandle(g_aloneLog); g_aloneLog = INVALID_HANDLE_VALUE; }
+    g_down = 2;
+    return done(true);
+}
+
+// The very last thing, after your globals' destructors.
+inline void ReleaseAll()
+{
+    if (g_alone)
+    {
+        UnmapViewOfFile(g_block);
+        if (g_aloneMap) CloseHandle(g_aloneMap);
+        if (g_aloneLog != INVALID_HANDLE_VALUE) CloseHandle(g_aloneLog);
+    }
+    g_block = nullptr;
+    g_aloneLog = INVALID_HANDLE_VALUE;
+    CloseHandle(shield::g_stopEvent);
+    CloseHandle(shield::g_userStopEvent);
 }
 } // namespace memhook
 
@@ -2645,8 +3318,13 @@ namespace memhook::shield
 {
 inline void LibraryMain(HINSTANCE, DWORD reason, LPVOID reserved)
 {
-    // FreeLibrary while the game runs on (not the game exiting): unhook and stop everything of ours.
-    if (reason == DLL_PROCESS_DETACH && !reserved) memhook::UnloadSelf();
+    // FreeLibrary while the game runs on (not the game exiting): unhook and stop everything of ours. Then
+    // your globals' destructors run, which get 3 seconds.
+    if (reason == DLL_PROCESS_DETACH && !reserved)
+    {
+        Shutdown(true);
+        if (t_rec && t_rec->top) t_rec->top->deadline = GetTickCount64() + kHangMs;
+    }
     if (reason == DLL_PROCESS_ATTACH)
     {
 #ifndef _DLL // a small DLL shares stdout with the game: leave its buffering alone
@@ -2655,7 +3333,7 @@ inline void LibraryMain(HINSTANCE, DWORD reason, LPVOID reserved)
         setvbuf(stderr, nullptr, _IONBF, 0);
 #endif
         InstallProcessHandlers();
-        g_own[0].h = CreateThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr);
+        if (HANDLE worker = StartThread(nullptr, 0, memhook::Worker, nullptr, 0, nullptr, 1, 0)) CloseHandle(worker);
     }
 }
 struct StartCall { HINSTANCE h; DWORD reason; LPVOID reserved; BOOL ok; };
@@ -2670,15 +3348,26 @@ inline void CallStartup(void* p)
 extern "C" BOOL WINAPI memhook_Entry(HINSTANCE h, DWORD reason, LPVOID reserved)
 {
     using namespace memhook::shield;
-    if (reason == DLL_PROCESS_ATTACH) PatchImports();
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        PatchImports();
+        if (!MakeGates()) return FALSE; // out of memory
+    }
     StartCall call{ h, reason, reserved, FALSE };
     Guard g;
     const long trip = RunGuarded(&g, CallStartup, &call, 0);
-    if (trip)
-    {
-        StartupFailed(reason, trip, g.code);
-        return reason == DLL_PROCESS_ATTACH ? FALSE : TRUE;
-    }
+    if (trip) StartupFailed(reason, trip, g.code);
+    if (reason == DLL_PROCESS_DETACH && !reserved) memhook::ReleaseAll();
+    if (trip) return reason == DLL_PROCESS_ATTACH ? FALSE : TRUE;
     return call.ok;
+}
+
+// x90 calls this (on a thread of its own, outside DllMain) before it frees the DLL. 1 = go ahead, 0 = not
+// now. Any DLL can export it: x90 does the same with yours. Return 2 if it frees itself.
+extern "C" __declspec(dllexport) DWORD WINAPI x90_unload(LPVOID)
+{
+    const bool ok = memhook::shield::Shutdown(false);
+    memhook::shield::ReleaseRec();
+    return ok ? 1 : 0;
 }
 #endif // MEMHOOK_NO_IMPL

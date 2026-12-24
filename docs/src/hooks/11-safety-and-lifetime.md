@@ -37,13 +37,14 @@ The guard protects the game from *your code failing*. It can't protect it from y
 ## Script lifetime and headless mode
 keywords: headless close x90 keep running detach reconnect adopt reattach lifetime unload
 summary: Scripts keep running in the game when x90 closes; attaching again picks them back up.
-see: Cheat-table C++ scripts, Globals and hot swap
+see: Unloading a DLL, Cheat-table C++ scripts, Globals and hot swap
 
 ### Details
 A loaded script lives **in the game**, not in x90:
 
 ```text
-F5 again             the new build takes over; the old one retires (its DLL stays loaded, idle)
+F5 again             the new build takes over; the old one's main and threads end, and its DLL
+                     stays loaded, idle
 delete a HOOK + F5   that detour is removed and the original bytes are restored
 switch a table       OnDisable runs, then its HOOKs are removed
   script off
@@ -60,6 +61,52 @@ Running headless is the point of the in-game menu: set your cheats up, close x90
 
 ### Notes
 A script that kept running across an x90 restart still has its Keep store and GUI values. Its *source* comes back from `%APPDATA%\x90\hooks.cpp` (or the table file); press F5 to rebuild it with your current code.
+
+## Unloading a DLL
+keywords: unload eject freelibrary x90_unload crash unloaded dll injection threads self unload
+summary: What happens when a DLL leaves the game, and how to make your own unload safely.
+see: Script lifetime and headless mode, OnEnable() / OnDisable()
+
+### Details
+Windows only removes a DLL's code. A thread still running in it, or a jump that still leads there, crashes the game on the next instruction (Event Viewer then shows `name.dll_unloaded`). So everything has to be out of the DLL first.
+
+**Script DLLs** (`<name>.dll` from the builds folder, x90 master projects) take care of it, whoever unloads them:
+
+```text
+OnDisable            runs first, if OnEnable did
+HOOKs                stop running; the game's original bytes go back
+main and threads     end at their next Sleep, wait or Print; a loop without one is broken into
+game threads         still in a HOOK are waited for, or got out of it if they loop or sleep
+in-game menu         closes
+```
+
+If a HOOK is in a call that doesn't return (a message box, say), x90 says so and the DLL stays loaded: try again once it has.
+
+**Other DLLs** are checked from outside. Hooks they left in the game's code are put back from the game's files, and threads passing through are waited for. A DLL with threads of its own that are still running can't go, and x90 tells you instead of crashing the game. *Unload anyway* ends those threads and frees it, at your own risk.
+
+A DLL that unloads itself (on a key, say) shows as unloaded in the list within a second.
+
+### Making your own DLL unload
+Export `x90_unload`. x90 calls it on a thread of its own before it frees the DLL:
+
+```cpp
+// return 1: cleaned up, free me     2: I free myself     0: not now
+extern "C" __declspec(dllexport) DWORD WINAPI x90_unload(LPVOID) {
+    g_running = false;                            // tell your thread to stop...
+    WaitForSingleObject(g_thread, 5000);          // ...and wait until it has
+    RemoveHooks();
+    return 1;
+}
+```
+
+If the DLL already unloads itself, with a loop that ends in `FreeLibraryAndExitThread`, one line is enough:
+
+```cpp
+extern "C" __declspec(dllexport) DWORD WINAPI x90_unload(LPVOID) { g_unload = true; return 2; }
+```
+
+### Notes
+Don't wait for a thread in `DllMain`: threads can't finish while it runs. Manual-mapped DLLs can't be unloaded, because Windows doesn't know about them.
 
 ## What x90 changes in the game
 keywords: footprint changes memory caves dll injected modules detectable

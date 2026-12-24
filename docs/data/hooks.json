@@ -865,7 +865,7 @@
    "syntax": "int main(int argc, char** argv);\nint main();                          // when you don't need the params\nvoid OnRun(const char* args);        // the older way, still supported",
    "details": "Optional: leave it out and Run does nothing. Use it for one-off actions: give gold, teleport, dump a structure, scan for something.\n\nIt works like `main` in a normal program, except that **Run (F6) starts it, not loading the build** (F5 only loads the code and arms the HOOKs). The params box next to Run is the command line: split into words at spaces, `\"quoted words\"` kept together (`\\\"` for a quote inside them). `argv[0]` is `\"script\"`, `argv[1]` the first word, and `argv[argc]` is null:\n\n```text\nparams box            argc   argv[1]  argv[2]   argv[3]\n(empty)               1\ngold 500              3      gold     500\ngive \"Big Sword\" 2    4      give     Big Sword  2\n```\n\nParse numbers with the C runtime: `atoi(argv[1])`, `strtof(argv[1], nullptr)`, `strtoull(argv[1], nullptr, 16)` for a hex address.\n\nIt runs on x90's **worker thread inside the game**, not on a game thread, so it can loop, `Sleep` and wait without freezing the game (unlike a HOOK). The status shows *Running...* until it returns, and F6 is refused until then. It needs a loaded build: before the first F5 you get *No build is loaded yet: Compile & Apply first (F5).*\n\nWhat it returns shows in the output when it isn't 0: `[main returned 2]`. `std::cout`, `printf` and `puts` print to the output pane, as everywhere in your code.\n\n`OnRun(const char* args)` is the older form: the whole params box as one string. Code that has it still works. With both in the code, Run calls `main` (and the output says so when the build loads).",
    "example": "int main(int argc, char** argv) {\n    if (argc < 3) {\n        Print(\"usage: x y   (type two numbers in the params box)\\n\");\n        return 1;\n    }\n    int x = atoi(argv[1]), y = atoi(argv[2]);\n    Print(\"x=%d y=%d\\n\", x, y);\n    return 0;\n}",
-   "notes": "A crash in main is caught and reported as `[main stopped: ...]`; the game keeps running. `exit()` can't end the game: it just stops main there (`return` is the way out). A long-running main keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).",
+   "notes": "A crash in main is caught and reported as `[main stopped: ...]`; the game keeps running. `exit()` can't end the game: it just stops main there (`return` is the way out). A main that loops forever is fine: it is stopped when you rebuild (F5), detach or unload the DLL. To stop it yourself, have the loop check something (a GUI Checkbox, say).",
    "sections": [],
    "see": [
     {
@@ -890,9 +890,9 @@
    "title": "OnEnable() / OnDisable()",
    "category": "Entry points and state",
    "keywords": "cheat table enable disable toggle script on off",
-   "summary": "Cheat-table C++ scripts: run when the script is switched on / off.",
+   "summary": "Run when a cheat-table script is switched on / off, and when a script DLL is loaded / unloaded.",
    "syntax": "void OnEnable();\nvoid OnDisable();",
-   "details": "Optional, and only called for C++ entries in the Cheat Table. Switching the entry **on** hooks every HOOK in its code, builds and loads the DLL, then calls `OnEnable`. Switching it **off** calls `OnDisable`, then unhooks.\n\nThey run on the worker thread, guarded like OnRun (`[OnEnable stopped: ...]`). Use them to set and restore values a HOOK doesn't cover, or to do a one-time AOB search.\n\nInternally these are OnRun calls with the reserved arguments `@x90:enable` and `@x90:disable`, which is why a script's OnRun never sees those two strings.",
+   "details": "Optional. For a C++ entry in the Cheat Table, switching it **on** hooks every HOOK in its code, builds and loads the DLL, then calls `OnEnable`. Switching it **off** calls `OnDisable`, then unhooks.\n\nA script DLL loaded on its own (from x90 master, x90's DLL Injection window or any other injector) calls `OnEnable` once its HOOKs are in, and `OnDisable` first thing when it is unloaded, while everything still works. The Scripts window's F5 calls neither.\n\nThey run on the worker thread, guarded like OnRun (`[OnEnable stopped: ...]`). Use them to set and restore values a HOOK doesn't cover, or to do a one-time AOB search.\n\nInternally these are OnRun calls with the reserved arguments `@x90:enable` and `@x90:disable`, which is why a script's OnRun never sees those two strings.",
    "example": "int g_saved;\nvoid OnEnable() {\n    g_saved = Mem<int>(Module(\"game.exe\") + 0x5F10);\n    Mem<int>(Module(\"game.exe\") + 0x5F10) = 999;\n}\nvoid OnDisable() {\n    Mem<int>(Module(\"game.exe\") + 0x5F10) = g_saved;\n}",
    "notes": "A global like `g_saved` is lost if the entry is rebuilt while on; use `Keep<int>(\"saved\")` when that matters.",
    "sections": [],
@@ -901,6 +901,11 @@
      "kind": "hooks",
      "id": "cheat-table-cpp-scripts",
      "title": "Cheat-table C++ scripts"
+    },
+    {
+     "kind": "hooks",
+     "id": "unloading-a-dll",
+     "title": "Unloading a DLL"
     },
     {
      "kind": "hooks",
@@ -945,9 +950,9 @@
    "keywords": "global static variable state reset reload build constructor",
    "summary": "Global variables live as long as one build.",
    "syntax": "",
-   "details": "Globals and statics are shared by all your HOOKs, OnRun and your threads in the same build: capture something in a HOOK, use it in OnRun.\n\nEvery F5 loads a **fresh DLL**, so globals start over at their initial values. The previous build's code is retired: the hooks switch to the new one at once, the old one stops writing to the Watch table and its worker thread exits. (Its DLL stays loaded, idle, until the game exits, because a game thread may still be finishing a hit inside it.)\n\nGlobal constructors run when the DLL loads, under the same guard as everything else: a constructor that crashes makes that build fail to load, with a message, and the previous build keeps running.",
+   "details": "Globals and statics are shared by all your HOOKs, OnRun and your threads in the same build: capture something in a HOOK, use it in OnRun.\n\nEvery F5 loads a **fresh DLL**, so globals start over at their initial values. The previous build's code is retired: the hooks switch to the new one at once, the old one stops writing to the Watch table, and its `main` and the threads it started are ended. (Its DLL stays loaded, idle, until the game exits, because a game thread may still be finishing a hit inside it.)\n\nGlobal constructors run when the DLL loads, under the same guard as everything else: a constructor that crashes makes that build fail to load, with a message, and the previous build keeps running.",
    "example": "uint64_t g_player;   // set by the hook, used by OnRun\nHOOK(\"game.exe+4A2C0\") { g_player = ctx.rcx; }\nvoid OnRun(const char*) { Print(\"player at %p\\n\", (void*)g_player); }",
-   "notes": "Threads you started in an old build keep running after a rebuild. Give them a stop condition that checks something the new build changes (a `Keep<int>` generation counter, say), or start them only once.",
+   "notes": "Threads of an old build end at their next `Sleep`, wait or `Print`, or are broken out of their loop after 0.3 seconds. Only one that is stuck in a call into the game or Windows goes on until that call returns.",
    "sections": [],
    "see": [
     {
@@ -1326,8 +1331,8 @@
    "summary": "A thread of your own inside the game, started once and stopped cleanly on rebuild.",
    "syntax": "",
    "details": "",
-   "example": "#include <thread>\nstatic int& gen = Keep<int>(\"loop generation\");\n\nvoid OnEnable() {                 // or OnRun, or a global constructor\n    int mine = ++gen;             // a newer build bumps it: older loops stop\n    std::thread([mine] {\n        while (gen == mine) {\n            uint64_t hp = Ptr(Module(\"game.exe\") + 0x5F00, 0x18);\n            if (hp && Mem<int>(hp) < 50) Mem<int>(hp) = 100;\n            Sleep(100);\n        }\n    }).detach();\n}\nvoid OnDisable() { ++gen; }",
-   "notes": "Threads you start are guarded like HOOKs: a crash in one ends that thread with a message, not the game.",
+   "example": "#include <thread>\nbool g_run = false;\n\nvoid OnEnable() {                 // or main, or a global constructor\n    g_run = true;\n    std::thread([] {\n        while (g_run) {\n            uint64_t hp = Ptr(Module(\"game.exe\") + 0x5F00, 0x18);\n            if (hp && Mem<int>(hp) < 50) Mem<int>(hp) = 100;\n            Sleep(100);\n        }\n    }).detach();\n}\nvoid OnDisable() { g_run = false; }",
+   "notes": "A rebuild, Detach and unloading the DLL end the loop by themselves, even a plain `while (true)`; `g_run` is for switching a cheat-table script off.\n\nThreads you start are guarded like HOOKs: a crash in one ends that thread with a message, not the game.",
    "sections": [],
    "see": [
     {
@@ -1671,7 +1676,7 @@
    "keywords": "api summary cheat sheet all functions list header reference",
    "summary": "Every name memhook.h gives you, on one page.",
    "syntax": "",
-   "details": "```text\nHOOK(\"addr\") { ... }               run code before an instruction; ctx = the registers\nctx.rax..r15, rsp(ro), rflags      general registers and flags\nctx.xmm[n].f / .d / .fs / .ds      SSE registers\nctx.Skip()                         don't run the hooked instruction\nctx.Return() / Return(v)           return from the function (first instruction only)\nctx.Arg<T>(i)                      argument i (first instruction only)\n\nMem<T>(a)                          memory as a variable: = += -= ++ ...\nRead<T>(a) / Write<T>(a, v)        safe read / write (0 / false when bad)\nPtr(base, o1, o2, ...)             follow a pointer chain\nModule(\"name\")                     a module's base (0 if not loaded)\nAob(pat, mod) / AobAll(...)        byte-pattern search\nRel32(a)                           a + 4 + [int32 at a]\nFn<Sig>(a)(args...)                call a game function\nOriginal(\"hook text\")              the hooked function's trampoline\n\nPrint(fmt, ...)                    text in the output pane\nWatch(name, v)                     a live value in the Watch table\nKeep<T>(name, init)                a variable that survives rebuilds\n\nCheckbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit\nButton / Text / Header / Separator Script GUI controls\n\nint main(int argc, char** argv)    F6 (or the older void OnRun(const char* args))\nvoid OnEnable() / OnDisable()      cheat-table scripts switched on / off\n```",
+   "details": "```text\nHOOK(\"addr\") { ... }               run code before an instruction; ctx = the registers\nctx.rax..r15, rsp(ro), rflags      general registers and flags\nctx.xmm[n].f / .d / .fs / .ds      SSE registers\nctx.Skip()                         don't run the hooked instruction\nctx.Return() / Return(v)           return from the function (first instruction only)\nctx.Arg<T>(i)                      argument i (first instruction only)\n\nMem<T>(a)                          memory as a variable: = += -= ++ ...\nRead<T>(a) / Write<T>(a, v)        safe read / write (0 / false when bad)\nPtr(base, o1, o2, ...)             follow a pointer chain\nModule(\"name\")                     a module's base (0 if not loaded)\nAob(pat, mod) / AobAll(...)        byte-pattern search\nRel32(a)                           a + 4 + [int32 at a]\nFn<Sig>(a)(args...)                call a game function\nOriginal(\"hook text\")              the hooked function's trampoline\n\nPrint(fmt, ...)                    text in the output pane\nWatch(name, v)                     a live value in the Watch table\nKeep<T>(name, init)                a variable that survives rebuilds\n\nCheckbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit\nButton / Text / Header / Separator Script GUI controls\n\nint main(int argc, char** argv)    F6 (or the older void OnRun(const char* args))\nvoid OnEnable() / OnDisable()      cheat-table scripts switched on / off, script DLLs loaded / unloaded\n```",
    "example": "",
    "notes": "",
    "sections": [],
@@ -1911,11 +1916,16 @@
    "keywords": "headless close x90 keep running detach reconnect adopt reattach lifetime unload",
    "summary": "Scripts keep running in the game when x90 closes; attaching again picks them back up.",
    "syntax": "",
-   "details": "A loaded script lives **in the game**, not in x90:\n\n```text\nF5 again             the new build takes over; the old one retires (its DLL stays loaded, idle)\ndelete a HOOK + F5   that detour is removed and the original bytes are restored\nswitch a table       OnDisable runs, then its HOOKs are removed\n  script off\nFile > Detach        every table script is switched off and every script stops: x90 leaves\n                     the game as it found it (apart from memory your code wrote)\nclose x90            scripts KEEP RUNNING: HOOKs, threads, Watch values, the in-game menu\nattach again         x90 reconnects: \"Reconnected to N C++ script(s) still running in the\n                     game\". Their detours become x90's again (only those whose jump is still\n                     in place), so F5 reuses them and Detach removes them\ngame exits           everything goes with it\n```\n\nRunning headless is the point of the in-game menu: set your cheats up, close x90, and keep toggling them with the menu key.",
+   "details": "A loaded script lives **in the game**, not in x90:\n\n```text\nF5 again             the new build takes over; the old one's main and threads end, and its DLL\n                     stays loaded, idle\ndelete a HOOK + F5   that detour is removed and the original bytes are restored\nswitch a table       OnDisable runs, then its HOOKs are removed\n  script off\nFile > Detach        every table script is switched off and every script stops: x90 leaves\n                     the game as it found it (apart from memory your code wrote)\nclose x90            scripts KEEP RUNNING: HOOKs, threads, Watch values, the in-game menu\nattach again         x90 reconnects: \"Reconnected to N C++ script(s) still running in the\n                     game\". Their detours become x90's again (only those whose jump is still\n                     in place), so F5 reuses them and Detach removes them\ngame exits           everything goes with it\n```\n\nRunning headless is the point of the in-game menu: set your cheats up, close x90, and keep toggling them with the menu key.",
    "example": "",
    "notes": "A script that kept running across an x90 restart still has its Keep store and GUI values. Its *source* comes back from `%APPDATA%\\x90\\hooks.cpp` (or the table file); press F5 to rebuild it with your current code.",
    "sections": [],
    "see": [
+    {
+     "kind": "hooks",
+     "id": "unloading-a-dll",
+     "title": "Unloading a DLL"
+    },
     {
      "kind": "hooks",
      "id": "cheat-table-cpp-scripts",
@@ -1925,6 +1935,35 @@
      "kind": "hooks",
      "id": "globals-and-hot-swap",
      "title": "Globals and hot swap"
+    }
+   ]
+  },
+  {
+   "id": "unloading-a-dll",
+   "title": "Unloading a DLL",
+   "category": "Safety and lifetime",
+   "keywords": "unload eject freelibrary x90_unload crash unloaded dll injection threads self unload",
+   "summary": "What happens when a DLL leaves the game, and how to make your own unload safely.",
+   "syntax": "",
+   "details": "Windows only removes a DLL's code. A thread still running in it, or a jump that still leads there, crashes the game on the next instruction (Event Viewer then shows `name.dll_unloaded`). So everything has to be out of the DLL first.\n\n**Script DLLs** (`<name>.dll` from the builds folder, x90 master projects) take care of it, whoever unloads them:\n\n```text\nOnDisable            runs first, if OnEnable did\nHOOKs                stop running; the game's original bytes go back\nmain and threads     end at their next Sleep, wait or Print; a loop without one is broken into\ngame threads         still in a HOOK are waited for, or got out of it if they loop or sleep\nin-game menu         closes\n```\n\nIf a HOOK is in a call that doesn't return (a message box, say), x90 says so and the DLL stays loaded: try again once it has.\n\n**Other DLLs** are checked from outside. Hooks they left in the game's code are put back from the game's files, and threads passing through are waited for. A DLL with threads of its own that are still running can't go, and x90 tells you instead of crashing the game. *Unload anyway* ends those threads and frees it, at your own risk.\n\nA DLL that unloads itself (on a key, say) shows as unloaded in the list within a second.",
+   "example": "",
+   "notes": "Don't wait for a thread in `DllMain`: threads can't finish while it runs. Manual-mapped DLLs can't be unloaded, because Windows doesn't know about them.",
+   "sections": [
+    {
+     "title": "Making your own DLL unload",
+     "body": "Export `x90_unload`. x90 calls it on a thread of its own before it frees the DLL:\n\n```cpp\n// return 1: cleaned up, free me     2: I free myself     0: not now\nextern \"C\" __declspec(dllexport) DWORD WINAPI x90_unload(LPVOID) {\n    g_running = false;                            // tell your thread to stop...\n    WaitForSingleObject(g_thread, 5000);          // ...and wait until it has\n    RemoveHooks();\n    return 1;\n}\n```\n\nIf the DLL already unloads itself, with a loop that ends in `FreeLibraryAndExitThread`, one line is enough:\n\n```cpp\nextern \"C\" __declspec(dllexport) DWORD WINAPI x90_unload(LPVOID) { g_unload = true; return 2; }\n```"
+    }
+   ],
+   "see": [
+    {
+     "kind": "hooks",
+     "id": "script-lifetime-and-headless-mode",
+     "title": "Script lifetime and headless mode"
+    },
+    {
+     "kind": "hooks",
+     "id": "onenable-ondisable",
+     "title": "OnEnable() / OnDisable()"
     }
    ]
   },
@@ -2035,5 +2074,5 @@
    ]
   }
  ],
- "version": 16
+ "version": 17
 }

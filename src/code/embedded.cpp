@@ -88,8 +88,6 @@ static void* WriteDllPath(HANDLE proc, const std::wstring& dll, std::string& err
     return remote;
 }
 
-static HMODULE FindModuleByName(HANDLE proc, const wchar_t* dllName);
-
 static bool WaitAndCheck(HANDLE th, void* remote, HANDLE proc, const std::wstring& dll, unsigned waitMs, std::string& error)
 {
     bool finished = WaitForSingleObject(th, waitMs) == WAIT_OBJECT_0;
@@ -100,11 +98,7 @@ static bool WaitAndCheck(HANDLE th, void* remote, HANDLE proc, const std::wstrin
     if (!finished) { error = "The target did not finish loading the DLL (frozen, or paused in a debugger?)."; return false; }
     // The exit code is only the low 32 bits of the HMODULE, which are 0 for a DLL loaded at a
     // 4 GB-aligned base: check the module list before calling that a failure.
-    if (!code)
-    {
-        const size_t sep = dll.find_last_of(L"\\/");
-        if (FindModuleByName(proc, sep == std::wstring::npos ? dll.c_str() : dll.c_str() + sep + 1)) return true;
-    }
+    if (!code && DllLoaded(proc, dll)) return true;
     if (!code) { error = "LoadLibrary failed inside the target (blocked by the game or anti-cheat, or a missing dependency)."; return false; }
     return true;
 }
@@ -299,25 +293,7 @@ static bool Inject_ThreadHijack(HANDLE proc, const std::wstring& dll, unsigned w
     while (GetTickCount() - start < waitMs)
     {
         Sleep(50);
-        HMODULE mods[512];
-        DWORD needed = 0;
-        if (EnumProcessModules(proc, mods, sizeof(mods), &needed))
-        {
-            int count = (int)(std::min<DWORD>(needed, sizeof(mods)) / sizeof(HMODULE)); // needed can exceed the array
-            // Check if the DLL basename is now loaded.
-            const wchar_t* dllSlash = wcsrchr(dll.c_str(), L'\\');
-            const wchar_t* dllBase = dllSlash ? dllSlash + 1 : dll.c_str();
-            for (int i = 0; i < count; i++)
-            {
-                wchar_t name[MAX_PATH];
-                if (GetModuleFileNameExW(proc, mods[i], name, MAX_PATH))
-                {
-                    const wchar_t* s = wcsrchr(name, L'\\');
-                    if (_wcsicmp(s ? s + 1 : name, dllBase) == 0) { found = true; break; }
-                }
-            }
-        }
-        if (found) break;
+        if (DllLoaded(proc, dll)) { found = true; break; }
     }
 
     // The stub memory and dll-path memory leak a small amount (~128 bytes) since the thread resumes
@@ -919,65 +895,6 @@ bool InjectDll(void* process, const std::wstring& dll, unsigned waitMs, InjectMe
         lastError = InjectMethodName(a.m) + std::string(": ") + err;
     }
     error = "All injection methods failed. Last: " + lastError;
-    return false;
-}
-
-// ---------------------------------------------------------------------------
-// EjectDll
-// ---------------------------------------------------------------------------
-
-// Returns the module whose file name matches `dllName`, or null if it isn't currently listed.
-static HMODULE FindModuleByName(HANDLE proc, const wchar_t* dllName)
-{
-    HMODULE mods[1024];
-    DWORD needed = 0;
-    if (!EnumProcessModules(proc, mods, sizeof(mods), &needed)) return nullptr;
-    int count = (int)(std::min<DWORD>(needed, sizeof(mods)) / sizeof(HMODULE)); // needed can exceed the array
-    for (int i = 0; i < count; i++)
-    {
-        wchar_t name[MAX_PATH];
-        if (GetModuleFileNameExW(proc, mods[i], name, MAX_PATH))
-        {
-            const wchar_t* slash = wcsrchr(name, L'\\');
-            const wchar_t* base = slash ? slash + 1 : name;
-            if (_wcsicmp(base, dllName) == 0) return mods[i];
-        }
-    }
-    return nullptr;
-}
-
-bool EjectDll(void* process, const wchar_t* dllName, unsigned waitMs, std::string& error)
-{
-    HANDLE proc = (HANDLE)process;
-    if (!FindModuleByName(proc, dllName)) { error = "Module not found in the target process."; return false; }
-
-    auto freeLib = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FreeLibrary");
-
-    // One load of a DLL can hold several references (loaded more than once, or pulled in by its own
-    // dependents), and each one keeps DllMain from re-running on the next inject. Drop references
-    // until the module is gone from the process, capped so a genuinely stuck module can't loop forever.
-    for (int i = 0; i < 64; i++)
-    {
-        HMODULE found = FindModuleByName(proc, dllName);
-        if (!found) return true; // fully unloaded
-
-        HANDLE th = CreateRemoteThread(proc, nullptr, 0, freeLib, found, 0, nullptr);
-        if (!th)
-        {
-            error = "CreateRemoteThread(FreeLibrary) failed (error " + std::to_string(GetLastError()) + ").";
-            return false;
-        }
-        bool finished = WaitForSingleObject(th, waitMs) == WAIT_OBJECT_0;
-        DWORD code = 0;
-        GetExitCodeThread(th, &code);
-        CloseHandle(th);
-        if (!finished) { error = "The target did not finish unloading the DLL."; return false; }
-        if (!code) { error = "FreeLibrary returned FALSE (the DLL may be pinned or still in use)."; return false; }
-    }
-
-    // Still listed after many drops: treat as success only if it actually went away.
-    if (!FindModuleByName(proc, dllName)) return true;
-    error = "The DLL is still loaded after repeated unloads (it may be pinned or still in use).";
     return false;
 }
 

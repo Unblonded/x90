@@ -24,7 +24,7 @@ if ($code -ne 0) { throw 'agent build failed' }
 
 $common = '/nologo /std:c++20 /O2 /EHsc /W3 /MT /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DCURL_STATICLIB'
 $inc = "/I`"$root\src`" /I`"$root\third_party\netcpp\include`" /I`"$root\third_party\netcpp\curl\include`""
-$src = @('tests\netsniff_test.cpp', 'src\code\netsniff.cpp', 'src\code\embedded.cpp', 'src\core\target.cpp',
+$src = @('tests\netsniff_test.cpp', 'src\code\netsniff.cpp', 'src\code\embedded.cpp', 'src\code\eject.cpp', 'src\core\target.cpp',
          'src\core\values.cpp', 'src\core\symbols.cpp') + (Get-ChildItem (Join-Path $root 'third_party\netcpp\src') -Filter *.cpp | ForEach-Object { "third_party\netcpp\src\$($_.Name)" })
 $src = $src | ForEach-Object { "`"$(Join-Path $root $_)`"" }
 $libs = "`"$root\third_party\netcpp\curl\lib\Release\libcurl.lib`" ws2_32.lib iphlpapi.lib crypt32.lib secur32.lib bcrypt.lib advapi32.lib user32.lib dbghelp.lib"

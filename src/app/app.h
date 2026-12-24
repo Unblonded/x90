@@ -909,18 +909,35 @@ private:
         std::string error;
         std::string when;       // time of the last inject / unload
         InjectMethod method = InjectMethod::Auto; // which method was used (Auto resolves to actual)
+        bool found = false;     // it was in the game already, this x90 didn't put it there
+        bool canForce = false;  // unloading was refused because it isn't safe: "Unload anyway" is offered
     };
     std::vector<InjectedDll> m_injected;
+    std::vector<std::wstring> m_everInjected; // this session's, to recognise them when attaching again
+    double m_nextInjectedCheck = 0;
+    void CheckInjected();                   // compares the list with what the game really has loaded
+    InjectedDll& InjectedEntry(const std::wstring& path); // found, or added
     bool m_showInjected = false;
     InjectMethod m_injectMethod = InjectMethod::Auto; // user's chosen default method
-    struct InjectResult { std::wstring path; bool ok; bool unload; std::string error; InjectMethod method; std::string when; std::string logMsg; };
+    struct InjectResult
+    {
+        std::wstring path;
+        unsigned long pid = 0; // the game it was for
+        bool ok = false;
+        bool unload = false;
+        bool already = false;  // inject: it was loaded, nothing was done
+        bool canForce = false; // unload: refused, but could be forced
+        std::string error;
+        InjectMethod method = InjectMethod::Auto;
+        std::string when, logMsg;
+    };
     std::mutex m_injectResultMutex;
     std::vector<InjectResult> m_injectResults;
     void DrainInjectResults();
     void InjectUserDll();                   // open the file picker and inject
     void InjectPath(const std::wstring& path); // inject (or re-inject) one DLL using the global method
     void InjectPath(const std::wstring& path, InjectMethod method); // inject with a specific method
-    void UnloadInjected(InjectedDll& d);
+    void UnloadInjected(InjectedDll& d, bool force = false);
     void DrawInjected();
     void DrawInjectMethodCombo(float width);
     void DrawInjectMenu(); // Tools menu entry

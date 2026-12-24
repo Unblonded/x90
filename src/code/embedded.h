@@ -40,8 +40,17 @@ bool InjectDll(void* process, const std::wstring& dll, unsigned waitMs, std::str
 bool InjectDll(void* process, const std::wstring& dll, unsigned waitMs, InjectMethod method,
                InjectMethod& usedMethod, std::string& error);
 
-// Unloads a DLL from the target with CreateRemoteThread(FreeLibrary). Finds the module by filename.
-bool EjectDll(void* process, const wchar_t* dllName, unsigned waitMs, std::string& error);
+// Unloads a DLL from the target without crashing it (eject.cpp). `dll` is its full path, or just a file
+// name. True once it's gone (also if it wasn't loaded). If it can't go safely (it has threads running, say)
+// it stays loaded, `error` says why and `unsafe` is set; `force` unloads it anyway. `waitMs`: how long each
+// step in the target may take.
+bool EjectDll(void* process, const std::wstring& dll, unsigned waitMs, std::string& error, bool force = false,
+              bool* unsafe = nullptr);
+
+// Full paths of the target's loaded modules, and whether `dll` (a full path or a file name) is one of them.
+std::vector<std::wstring> LoadedDlls(void* process);
+bool DllLoaded(void* process, const std::wstring& dll);
+bool SameDll(const std::wstring& pathA, const std::wstring& pathB); // the same file, however it's spelled
 
 // Opens the target with what injecting and talking to an agent needs (thread creation, memory,
 // SYNCHRONIZE). nullptr with `error` set on failure.

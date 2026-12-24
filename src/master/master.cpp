@@ -315,7 +315,7 @@ const char* kMainTemplate =
     "    Print(\"%NAME% loaded\\n\");\n"
     "}\n"
     "\n"
-    "// Runs when the DLL is unloaded (Shift+F5).\n"
+    "// Runs when the DLL is unloaded (Shift+F5). Threads you started are stopped after it, and HOOKs come off.\n"
     "void OnDisable()\n"
     "{\n"
     "    Print(\"%NAME% unloaded\\n\");\n"
@@ -1307,6 +1307,15 @@ void MasterApp::ParseProblems(const std::string& log)
         if (ParseProblemLine(line, m_proj.dir, p)) m_problems.push_back(p);
 }
 
+// The project's DLL in the game right now: each F5 loads a copy from a folder of its own.
+static std::vector<std::wstring> LoadedCopies(void* process, const std::string& dllName)
+{
+    std::vector<std::wstring> out;
+    for (std::wstring& path : LoadedDlls(process))
+        if (!_stricmp(FileName(U(path.c_str())).c_str(), dllName.c_str())) out.push_back(std::move(path));
+    return out;
+}
+
 void MasterApp::Inject()
 {
     DWORD pid;
@@ -1323,18 +1332,15 @@ void MasterApp::Inject()
     // The game keeps the DLL it loaded open, so it gets a copy (.x90\run\<n>\<name>.dll): bin\<name>.dll stays
     // free for the next build. A build of this project still loaded there goes first (its HOOKs come off;
     // the new build puts them back).
-    std::vector<std::string> loaded;
-    {
-        std::lock_guard<std::mutex> l(m_pollLock);
-        loaded = m_loadedHere;
-    }
     const std::string dllName = m_proj.name + ".dll";
-    if (!loaded.empty())
+    for (const std::wstring& path : LoadedCopies(h, dllName))
     {
         std::string e;
-        for (size_t k = 0; k < loaded.size(); k++)
-            if (EjectDll(h, W(dllName).c_str(), 5000, e)) Log("Unloaded the earlier build (" + loaded[k] + ")");
-            else { Log("Couldn't unload the earlier build: " + e); break; }
+        if (EjectDll(h, path, 15000, e)) { Log("Unloaded the earlier build (" + U(path.c_str()) + ")"); continue; }
+        // Two builds at once would fight over the same HOOKs.
+        Log("Couldn't unload the earlier build, so the new one wasn't loaded: " + e);
+        CloseHandle(h);
+        return;
     }
     const std::string runDir = WorkDir() + "\\run";
     CreateDirectoryW(W(runDir).c_str(), nullptr);
@@ -1391,25 +1397,23 @@ void MasterApp::Inject()
 void MasterApp::Unload()
 {
     DWORD pid;
-    std::vector<std::string> loaded;
     {
         std::lock_guard<std::mutex> l(m_pollLock);
         pid = m_targetPid;
-        loaded = m_loadedHere;
     }
     if (!pid) { Log("The game isn't running."); return; }
     std::string err;
     void* h = OpenForInjection(pid, err);
     if (!h) { Log("Can't open " + m_proj.target + ": " + err); return; }
-    int n = 0;
-    for (size_t k = 0; k < loaded.size(); k++)
+    const std::vector<std::wstring> loaded = LoadedCopies(h, m_proj.name + ".dll");
+    for (const std::wstring& path : loaded)
     {
         std::string e;
-        if (EjectDll(h, W(m_proj.name + ".dll").c_str(), 5000, e)) { Log("Unloaded " + loaded[k]); n++; }
-        else { Log("Couldn't unload " + loaded[k] + ": " + e); break; }
+        if (EjectDll(h, path, 15000, e)) Log("Unloaded " + U(path.c_str()));
+        else Log("Couldn't unload " + U(path.c_str()) + ": " + e);
     }
     CloseHandle(h);
-    if (!n) Log("Nothing of " + m_proj.name + " is loaded in " + m_proj.target + ".");
+    if (loaded.empty()) Log("Nothing of " + m_proj.name + " is loaded in " + m_proj.target + ".");
 }
 
 // What the loaded DLL prints goes to <its file>.log beside it (memhook.h, when there's no x90).

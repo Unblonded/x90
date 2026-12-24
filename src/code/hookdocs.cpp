@@ -404,9 +404,11 @@ std::vector<HookDoc> Build()
         "the game: it just stops main.");
     Add(v, E, "OnEnable() / OnDisable()", "cheat table enable disable toggle script",
         "void OnEnable();\nvoid OnDisable();",
-        "Cheat-table C++ scripts: run when the script is switched on / off.",
-        "Optional, only used by C++ entries in the Cheat Table. Switching the entry on hooks every HOOK in its "
-        "code, builds it, then calls OnEnable. Switching it off calls OnDisable, then unhooks.\n\n"
+        "Run when a cheat-table script is switched on / off, and when a script DLL is loaded / unloaded.",
+        "Optional. For a C++ entry in the Cheat Table, switching it on hooks every HOOK in its code, builds it, "
+        "then calls OnEnable. Switching it off calls OnDisable, then unhooks.\n\n"
+        "A script DLL loaded on its own (x90 master, the DLL Injection window, any injector) calls OnEnable once "
+        "its HOOKs are in, and OnDisable first thing when it is unloaded.\n\n"
         "Use them to set or restore values that a HOOK doesn't cover.",
         "int g_saved;\n"
         "void OnEnable() {\n"
@@ -432,7 +434,8 @@ std::vector<HookDoc> Build()
         "Globals and statics are shared by all your HOOKs and OnRun in the same build: capture something in a "
         "HOOK, use it in OnRun.\n\n"
         "Every F5 loads a fresh DLL, so globals start over. The previous build's code is retired: the hooks "
-        "switch to the new one at once and the old one stops writing to the Watch table.\n\n"
+        "switch to the new one at once, the old one stops writing to the Watch table, and its main and threads "
+        "are ended.\n\n"
         "To keep a value across builds, use Keep<T>(\"name\") instead of a plain global.",
         "uint64_t g_player;   // set by the hook, used by OnRun\n"
         "HOOK(\"game.exe+4A2C0\") { g_player = ctx.rcx; }\n"

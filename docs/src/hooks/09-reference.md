@@ -155,5 +155,5 @@ Checkbox / SliderInt / SliderFloat / InputInt / InputFloat / Combo / ColorEdit
 Button / Text / Header / Separator Script GUI controls
 
 int main(int argc, char** argv)    F6 (or the older void OnRun(const char* args))
-void OnEnable() / OnDisable()      cheat-table scripts switched on / off
+void OnEnable() / OnDisable()      cheat-table scripts switched on / off, script DLLs loaded / unloaded
 ```

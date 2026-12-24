@@ -49,12 +49,12 @@ int main(int argc, char** argv) {
 ```
 
 ### Notes
-A crash in main is caught and reported as `[main stopped: ...]`; the game keeps running. `exit()` can't end the game: it just stops main there (`return` is the way out). A long-running main keeps going until it returns: give it a way to stop (a `Keep<bool>` flag or a GUI Checkbox it checks in its loop).
+A crash in main is caught and reported as `[main stopped: ...]`; the game keeps running. `exit()` can't end the game: it just stops main there (`return` is the way out). A main that loops forever is fine: it is stopped when you rebuild (F5), detach or unload the DLL. To stop it yourself, have the loop check something (a GUI Checkbox, say).
 
 ## OnEnable() / OnDisable()
 keywords: cheat table enable disable toggle script on off
-summary: Cheat-table C++ scripts: run when the script is switched on / off.
-see: Cheat-table C++ scripts, Keep<T>("name")
+summary: Run when a cheat-table script is switched on / off, and when a script DLL is loaded / unloaded.
+see: Cheat-table C++ scripts, Unloading a DLL, Keep<T>("name")
 
 ### Syntax
 ```cpp
@@ -63,7 +63,9 @@ void OnDisable();
 ```
 
 ### Details
-Optional, and only called for C++ entries in the Cheat Table. Switching the entry **on** hooks every HOOK in its code, builds and loads the DLL, then calls `OnEnable`. Switching it **off** calls `OnDisable`, then unhooks.
+Optional. For a C++ entry in the Cheat Table, switching it **on** hooks every HOOK in its code, builds and loads the DLL, then calls `OnEnable`. Switching it **off** calls `OnDisable`, then unhooks.
+
+A script DLL loaded on its own (from x90 master, x90's DLL Injection window or any other injector) calls `OnEnable` once its HOOKs are in, and `OnDisable` first thing when it is unloaded, while everything still works. The Scripts window's F5 calls neither.
 
 They run on the worker thread, guarded like OnRun (`[OnEnable stopped: ...]`). Use them to set and restore values a HOOK doesn't cover, or to do a one-time AOB search.
 
@@ -117,7 +119,7 @@ see: Keep<T>("name"), The build pipeline (F5)
 ### Details
 Globals and statics are shared by all your HOOKs, OnRun and your threads in the same build: capture something in a HOOK, use it in OnRun.
 
-Every F5 loads a **fresh DLL**, so globals start over at their initial values. The previous build's code is retired: the hooks switch to the new one at once, the old one stops writing to the Watch table and its worker thread exits. (Its DLL stays loaded, idle, until the game exits, because a game thread may still be finishing a hit inside it.)
+Every F5 loads a **fresh DLL**, so globals start over at their initial values. The previous build's code is retired: the hooks switch to the new one at once, the old one stops writing to the Watch table, and its `main` and the threads it started are ended. (Its DLL stays loaded, idle, until the game exits, because a game thread may still be finishing a hit inside it.)
 
 Global constructors run when the DLL loads, under the same guard as everything else: a constructor that crashes makes that build fail to load, with a message, and the previous build keeps running.
 
@@ -129,7 +131,7 @@ void OnRun(const char*) { Print("player at %p\n", (void*)g_player); }
 ```
 
 ### Notes
-Threads you started in an old build keep running after a rebuild. Give them a stop condition that checks something the new build changes (a `Keep<int>` generation counter, say), or start them only once.
+Threads of an old build end at their next `Sleep`, wait or `Print`, or are broken out of their loop after 0.3 seconds. Only one that is stuck in a call into the game or Windows goes on until that call returns.
 
 ## Keep<T>("name")
 keywords: keep persist survive rebuild hot reload state static counter save
